@@ -515,14 +515,71 @@ LRESULT CALLBACK dropSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD
             wpos->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
         }
     }
+    if (msg == WM_SIZE) {       /* own round shape, so Win10 rounds too */
+        RECT w; GetWindowRect(h, &w);
+        const int rad = MulDiv(20, (int)GetDpiForWindow(g_main), 96);    /* same as the field */
+        SetWindowRgn(h, CreateRoundRectRgn(0, 0, w.right - w.left + 1, w.bottom - w.top + 1, rad, rad), TRUE);
+    }
+    if (msg == WM_NCPAINT) {
+        DefSubclassProc(h, msg, wp, lp);
+        RECT w; GetWindowRect(h, &w); OffsetRect(&w, -w.left, -w.top);
+        const int rad = MulDiv(20, (int)GetDpiForWindow(g_main), 96);    /* same as the field */
+        HDC dc = GetWindowDC(h);
+        HPEN pen = CreatePen(PS_SOLID, 1, kBSub);
+        HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, 0, 0, w.right, w.bottom, rad, rad);
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+        ReleaseDC(h, dc);
+        return 0;
+    }
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, dropSub, ref);
     return DefSubclassProc(h, msg, wp, lp);
 }
+/* the closed combo: field colour, text, chevron. The rounded field around it is the parent's */
+LRESULT CALLBACK comboSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT r; GetClientRect(h, &r);
+        HBRUSH b = CreateSolidBrush(kBg2); FillRect(dc, &r, b); DeleteObject(b);
+        const int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+        const int cw = S(18);
+        if (sel >= 0) {
+            const LRESULT len = SendMessageW(h, CB_GETLBTEXTLEN, sel, 0);
+            if (len > 0) {
+                std::wstring t(size_t(len) + 1, L'\0');
+                SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)t.data());
+                RECT tr = r; tr.left += S(4); tr.right -= cw + S(4);
+                inkText(dc, t.c_str(), tr, g_font, IsWindowEnabled(h) ? kText : kText3, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        }
+        const bool open = SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0;
+        HPEN pen = CreatePen(PS_SOLID, S(2) > 1 ? 2 : 1, GetFocus() == h || open ? kAccent2 : kText2);
+        HGDIOBJ op = SelectObject(dc, pen);
+        const int cx = r.right - cw / 2 - S(2), cy = (r.top + r.bottom) / 2, a = S(4);
+        POINT v[3] = {{cx - a, cy - a / 2}, {cx, cy + a / 2}, {cx + a, cy - a / 2}};
+        if (open) { v[0].y = v[2].y = cy + a / 2; v[1].y = cy - a / 2; }
+        Polyline(dc, v, 3);
+        SelectObject(dc, op); DeleteObject(pen);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == CB_SETCURSEL) {
+        const LRESULT res = DefSubclassProc(h, msg, wp, lp);
+        InvalidateRect(h, nullptr, FALSE);
+        return res;
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, comboSub, 0);
+    return DefSubclassProc(h, msg, wp, lp);
+}
 void roundDrop(HWND combo, int field) {
+    SetWindowSubclass(combo, comboSub, 0, 0);
     COMBOBOXINFO ci{sizeof(ci)};
     if (!GetComboBoxInfo(combo, &ci) || !ci.hwndList) return;
-    int round = 2;      /* DWMWCP_ROUND; Win10 ignores it */
-    DwmSetWindowAttribute(ci.hwndList, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &round, sizeof(round));
+    SetWindowTheme(ci.hwndList, L"DarkMode_Explorer", nullptr);     /* dark scrollbar */
+    SetClassLongPtrW(ci.hwndList, GCL_STYLE, GetClassLongPtrW(ci.hwndList, GCL_STYLE) & ~CS_DROPSHADOW);   /* its square shadow shows in the cut corners */
+    int square = 1;     /* DWMWCP_DONOTROUND: the window region does the rounding */
+    DwmSetWindowAttribute(ci.hwndList, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &square, sizeof(square));
     SetWindowSubclass(ci.hwndList, dropSub, field, field);
 }
 
@@ -3384,6 +3441,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     }
     case WM_COMMAND:
+        if ((HIWORD(wp) == CBN_DROPDOWN || HIWORD(wp) == CBN_CLOSEUP || HIWORD(wp) == CBN_SELCHANGE) &&
+            ((HWND)lp == g_source || (HWND)lp == g_presetPick)) InvalidateRect((HWND)lp, nullptr, FALSE);    /* chevron, text */
         switch (LOWORD(wp)) {
         case ID_SEARCH: if (HIWORD(wp) == EN_CHANGE) { if (g_procsStale) syncProcs(); applyProcFilter(); } break;
         case ID_FILTER: if (HIWORD(wp) == EN_CHANGE && !g_filterQuiet) applyResultFilter(false); break;
