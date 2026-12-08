@@ -44,6 +44,11 @@ if(WIN32)
     src/scan_driver.hpp
     src/scan_service.hpp
     src/process_scan_win32.hpp
+    src/process_info_win32.hpp
+    src/watch.hpp
+    src/inflate.hpp
+    src/token_tools.hpp
+    src/domain_tools.hpp
     src/file_read.hpp
     src/workspace.hpp
     src/session_store.hpp
@@ -87,6 +92,15 @@ target_compile_definitions(test_presets PRIVATE SR_SOURCE_DIR="${CMAKE_SOURCE_DI
 add_test(NAME regex_presets COMMAND test_presets)
 add_executable(test_features tests/test_features.cpp)
 add_test(NAME result_features COMMAND test_features)
+add_executable(test_inflate tests/test_inflate.cpp)
+add_test(NAME inflate COMMAND test_inflate)
+add_executable(test_tokens tests/test_tokens.cpp)
+add_test(NAME jwt_tokens COMMAND test_tokens)
+add_executable(test_domains tests/test_domains.cpp)
+add_test(NAME domains_psl COMMAND test_domains)
+add_executable(test_watch tests/test_watch.cpp)
+target_include_directories(test_watch PRIVATE src)
+add_test(NAME watch_tree COMMAND test_watch)
 add_test(NAME export_json_strict COMMAND ${CMAKE_COMMAND}
   "-DFEATURES=$<TARGET_FILE:test_features>" -P "${CMAKE_SOURCE_DIR}/tests/json_strict.cmake")
 add_executable(test_workspace tests/test_workspace.cpp)
@@ -101,6 +115,9 @@ endif()
 if(WIN32)
   add_executable(test_process_guard tests/test_process_guard.cpp)
   add_test(NAME process_guard COMMAND test_process_guard)
+  add_executable(test_process_info tests/test_process_info.cpp)
+  target_include_directories(test_process_info PRIVATE src)
+  add_test(NAME process_info COMMAND test_process_info)
 endif()
 # Driver test: runs the multi-threaded scan over a mock IMemoryReader (needs the
 # FXChainPlayer headers for the interface, but opens no real process). Skipped

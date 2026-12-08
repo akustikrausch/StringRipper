@@ -2,6 +2,7 @@
 
 #include "scan_driver.hpp"
 #include "pe_sections.hpp"
+#include "process_info_win32.hpp"
 #include "audio/rip_backend.h"
 #include <windows.h>
 #include <psapi.h>
@@ -28,6 +29,7 @@ public:
     explicit RegionLabeler(uint32_t pid) {
         h_ = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
         if (!h_) return;
+        params_ = paramRanges(h_);
         BOOL wow = FALSE;
         IsWow64Process(h_, &wow);
         using NtQuery = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -82,6 +84,11 @@ public:
         if (!h_ || !VirtualQueryEx(h_, reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi))) return {};
         const uint64_t base = reinterpret_cast<uint64_t>(mbi.AllocationBase);
         spanEnd = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (mbi.Type != MEM_IMAGE)
+            for (const auto& r : params_) {
+                if (address >= r.lo && address < r.hi) { spanEnd = std::min(spanEnd, r.hi); return r.label; }
+                if (r.lo > address && r.lo < spanEnd) spanEnd = r.lo;
+            }
         if (mbi.Type == MEM_IMAGE) {
             const Module& m = module(base);
             const uint64_t rva = address - base;
@@ -133,6 +140,7 @@ private:
     }
 
     HANDLE h_ = nullptr;
+    std::vector<ParamRange> params_;
     std::vector<std::pair<uint64_t, uint64_t>> stacks_;
     std::unordered_set<uint64_t> heaps_;
     std::unordered_map<uint64_t, Module> modules_;
@@ -181,6 +189,76 @@ inline ProcessScan scanProcesses(const Detector& detector, const std::vector<uin
     }
     out.groups = pool.finish();
     return out;
+}
+
+/* the pid and every live process below it */
+inline std::vector<uint32_t> processTree(uint32_t root) { return descendants(root, procSnapshot(true)); }
+
+/* catch on start: poll every 100 ms, scan each new match at once and again every
+   everyMs until it exits, all passes in one result. With tree its children are
+   followed too, also after it exited. Ends when every caught instance and
+   followed child has gone, or on cancel. */
+struct CatchRun { std::vector<Group> groups; std::vector<std::string> caught; std::size_t passes = 0; };
+inline CatchRun catchProcesses(const Detector& detector, const std::string& pattern, unsigned everyMs, bool tree,
+                               const std::function<bool()>& cancel,
+                               const std::function<void(const CatchRun&)>& onPass = {},
+                               const std::function<void()>& pause = {}) {
+    CatchRun run;
+    Watch w; w.pattern = pattern; w.arm(procSnapshot());
+    std::unordered_map<uint32_t, ULONGLONG> due;
+    std::unordered_set<uint32_t> kids, prev(w.known);
+    std::unordered_map<uint32_t, ULONGLONG> family;    /* caught + children: pid -> when it was seen gone */
+    while (!(cancel && cancel())) {
+        const ULONGLONG t0 = GetTickCount64();
+        const auto now = procSnapshot();
+        for (uint32_t pid : w.tick(now)) {
+            due[pid] = 0; family[pid] = 0;
+            for (const auto& p : now) if (p.pid == pid) run.caught.push_back(p.name + " (pid " + std::to_string(pid) + ")");
+        }
+        std::unordered_set<uint32_t> running;
+        for (const auto& p : now) running.insert(p.pid);
+        if (tree) {
+            /* a new process whose parent is in the family joins it at once, also when
+               that parent just exited: setup.exe starts msiexec and quits */
+            for (const auto& p : now)
+                if (!prev.count(p.pid) && family.count(p.parent) && family.emplace(p.pid, 0).second) {
+                    kids.insert(p.pid); due[p.pid] = 0;
+                }
+            for (auto it = family.begin(); it != family.end();) {
+                if (running.count(it->first)) it->second = 0;
+                else if (!it->second) it->second = t0;
+                it = it->second && t0 - it->second > 1000 ? family.erase(it) : ++it;
+            }
+        }
+        prev = running;
+        for (auto it = due.begin(); it != due.end();)
+            it = w.live.count(it->first) || (kids.count(it->first) && running.count(it->first)) ? ++it : due.erase(it);
+        std::vector<uint32_t> roots;
+        for (auto& [pid, at] : due) if (t0 >= at) { roots.push_back(pid); at = t0 + everyMs; }
+        if (!roots.empty()) {
+            std::vector<uint32_t> pids = roots;
+            if (tree) {
+                /* children stay followed after their parent exits: a bootstrapper
+                   hands over to its child and quits */
+                const auto timed = procSnapshot(true);
+                std::unordered_set<uint32_t> seen(roots.begin(), roots.end());
+                for (uint32_t r : roots)
+                    for (uint32_t c : descendants(r, timed))
+                        if (seen.insert(c).second) {
+                            pids.push_back(c);
+                            if (!due.count(c)) { due[c] = t0 + everyMs; kids.insert(c); }
+                        }
+            }
+            auto scan = scanProcesses(detector, pids, true, cancel, nullptr, {}, pause);
+            run.groups = mergeGroups(std::move(run.groups), std::move(scan.groups));
+            ++run.passes;
+            if (onPass) onPass(run);
+        }
+        if (w.done() && due.empty()) break;
+        const ULONGLONG spent = GetTickCount64() - t0;
+        if (spent < 100) Sleep(DWORD(100 - spent));
+    }
+    return run;
 }
 
 inline std::vector<Group> scanProcess(const Detector& detector, uint32_t pid,

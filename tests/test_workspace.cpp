@@ -33,6 +33,12 @@ int main() {
     require(parsed && parsed->sources == job.sources && parsed->files.exclude == "ignored" &&
             parsed->monitorSeconds == 5, "job roundtrip");
     {
+        ur::ScanJob off = job; off.options.inflate = false;
+        auto back = ur::parseJob(ur::serializeJob(off));
+        require(back && !back->options.inflate, "job keeps gzip/zlib off");
+        require(ur::parseJob(ur::serializeJob(job))->options.inflate, "job keeps gzip/zlib on");
+    }
+    {
         ur::ScanJob process = job;
         process.sources.clear(); process.pid = 1234; process.processName = "app.exe";
         auto current = ur::parseJob(ur::serializeJob(process));

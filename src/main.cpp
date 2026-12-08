@@ -55,6 +55,7 @@
 #include "file_read.hpp"
 #include "scan_service.hpp"
 #include "process_scan_win32.hpp"
+#include "token_tools.hpp"
 #include "process_guard_win32.hpp"
 #include "session_store.hpp"
 #include "update.hpp"
@@ -167,7 +168,7 @@ static int runCli(int argc, wchar_t** argv) {
         return 0;
     }
 
-    if (cli.help || (inputs.empty() && pid == 0 && name.empty() && cli.runJob.empty() &&
+    if (cli.help || (inputs.empty() && pid == 0 && name.empty() && cli.wait.empty() && cli.runJob.empty() &&
                      !cli.listJobs && !cli.listFavorites && cli.favorite.empty() &&
                      !cli.openSession && !cli.compareA)) {
         std::printf(
@@ -176,13 +177,16 @@ static int runCli(int argc, wchar_t** argv) {
             "  StringRipper.exe --pid N            [options]   scan a running process\n"
             "  StringRipper.exe --name APP.exe     [options]   scan every running instance of it\n"
             "  StringRipper.exe --file PATH ...    [options]   scan files\n"
-            "  StringRipper.exe --folder PATH ...  [options]   scan a folder (recursive)\n\n"
+            "  StringRipper.exe --folder PATH ...  [options]   scan a folder (recursive)\n"
+            "  StringRipper.exe --wait APP*.exe    [options]   catch it when it starts, scan until it exits\n\n"
             "Options:\n"
             "  --regex PAT      regex mode with a custom ECMAScript pattern\n"
-            "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,filepath,fileurl\n"
+            "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,jwt,filepath,fileurl\n"
             "  --scheme LIST    URL mode: only these schemes (e.g. http,https)\n"
             "  --icase          case-insensitive matching\n"
-            "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped   turn off a decoder\n"
+            "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped --no-inflate   turn off a decoder\n"
+            "  --tree           with --pid or --wait: the process and everything it started\n"
+            "  --every N        with --wait: seconds between passes (default 2)\n"
             "  --ignore RULE    hide a host (and its subdomains), a *glob* or =exact value; repeatable\n"
             "  --out FILE       write results to FILE (never uses the clipboard)\n\n"
             "  --format TYPE    txt (default), csv, json or sqlite\n"
@@ -255,7 +259,18 @@ static int runCli(int argc, wchar_t** argv) {
     catch (const ur::RegexError& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
 
     std::vector<ur::Group> groups;
-    if (!name.empty()) {
+    if (!cli.wait.empty()) {
+        static std::atomic<bool> stop{false};
+        SetConsoleCtrlHandler([](DWORD t) -> BOOL {
+            if (t != CTRL_C_EVENT && t != CTRL_BREAK_EVENT) return FALSE;
+            stop = true; return TRUE;
+        }, TRUE);
+        std::fprintf(stderr, "waiting for %s, ctrl+c stops and keeps what was found\n", cli.wait.c_str());
+        auto run = ur::catchProcesses(*det, cli.wait, cli.every * 1000, cli.tree, [] { return stop.load(); },
+            [](const ur::CatchRun& r) { std::fprintf(stderr, "pass %zu: %zu results\n", r.passes, ur::countFindings(r.groups)); });
+        for (const auto& c : run.caught) std::fprintf(stderr, "caught %s\n", c.c_str());
+        groups = std::move(run.groups);
+    } else if (!name.empty()) {
         std::vector<uint32_t> pids;
         for (const auto& p : fxchain::ripBackend().enumerate())
             if (_stricmp(p.name.c_str(), name.c_str()) == 0 || _stricmp(p.name.c_str(), (name + ".exe").c_str()) == 0)
@@ -268,6 +283,12 @@ static int runCli(int argc, wchar_t** argv) {
             return 2;
         }
         if (scan.denied) std::fprintf(stderr, "note: %zu of %zu instances could not be opened\n", scan.denied, pids.size());
+        groups = std::move(scan.groups);
+    } else if (pid && cli.tree) {
+        auto pids = ur::processTree(pid);
+        if (pids.empty()) { std::fprintf(stderr, "error: no running process with pid %lu\n", (unsigned long)pid); return 2; }
+        auto scan = ur::scanProcesses(*det, pids, true, {});
+        if (!scan.opened) { std::fprintf(stderr, "error: cannot open pid %lu\n", (unsigned long)pid); return 2; }
         groups = std::move(scan.groups);
     } else if (pid) {
         bool denied = false, needsElev = false, fdenied = false;
@@ -288,7 +309,8 @@ static int runCli(int argc, wchar_t** argv) {
     if (format == "sqlite" || !cli.sessionName.empty()) {
         try {
             ur::SessionStore db(format == "sqlite" && !cli.outFile.empty() ? cli.outFile : cli.dbFile);
-            std::string source = pid ? "pid:" + std::to_string(pid) : !name.empty() ? "name:" + name : "";
+            std::string source = pid ? "pid:" + std::to_string(pid) : !name.empty() ? "name:" + name :
+                                 !cli.wait.empty() ? "wait:" + cli.wait : "";
             for (const auto& input : inputs) {
                 if (!source.empty()) source += "; ";
                 source += ur::pathUtf8(input);
@@ -322,7 +344,8 @@ enum : int {
     ID_CUSTOM, ID_SCAN, ID_CANCEL, ID_RESULTS, ID_COPY, ID_SAVE, ID_EDITOR, ID_ABOUT, ID_FILTER,
     ID_P_DL, ID_CRAP, ID_CLEAR, ID_PRESETS, ID_NEW_ONLY, ID_PAUSE, ID_PAGE_PREV, ID_PAGE_NEXT,
     ID_WORKSPACE, ID_MONITOR, ID_MONITOR_INTERVAL, ID_SCAN_SETTINGS, ID_DASHBOARD,
-    ID_ENC_ESC, ID_ALL_INSTANCES, ID_IGNORE, ID_PRESET_PICK, ID_DUMP, ID_KILL
+    ID_ENC_ESC, ID_ALL_INSTANCES, ID_IGNORE, ID_PRESET_PICK, ID_DUMP, ID_KILL,
+    ID_ENC_INFLATE, ID_P_JWT, ID_TREE, ID_CATCH, ID_INFO, ID_BY_SITE
 };
 constexpr UINT WM_APP_DONE = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE_FOUND = WM_APP + 2;   // background check found a newer version
@@ -330,6 +353,7 @@ constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 3; // wParam = percent, downloa
 constexpr UINT WM_APP_UPDATE_DONE = WM_APP + 4;     // wParam: 1 = ready to relaunch, 0 = failed (lParam = wchar_t* msg)
 constexpr UINT WM_APP_UPDATE_UPTODATE = WM_APP + 5; // manual check: nothing newer
 constexpr UINT WM_APP_DUMP_DONE = WM_APP + 6;      // wParam: 1 = written, lParam = error code
+constexpr UINT WM_APP_PASS = WM_APP + 7;           // catch on start: lParam = merged groups so far
 constexpr UINT_PTR TIMER_PROGRESS = 1;
 constexpr UINT_PTR TIMER_PROCS = 2;
 constexpr UINT_PTR TIMER_MONITOR = 3;
@@ -362,6 +386,7 @@ HWND g_scan, g_pause, g_cancel, g_monitor, g_monitorInterval, g_status;
 HWND g_secResults, g_filter, g_results, g_copy, g_save, g_editor, g_clear, g_about;
 HWND g_pagePrev, g_pageNext, g_pageLabel, g_workspace, g_dashboard;
 HWND g_newOnly, g_allInst, g_ignoreChip, g_presetPick, g_dump, g_kill;
+HWND g_inflate, g_pJwt, g_tree, g_catch, g_info, g_bySite;
 std::thread g_dumpThread;
 std::wstring g_dumpPath;
 ur::ScanComparison g_comparison;
@@ -432,7 +457,8 @@ bool g_updateManual = false;                       // true while a user-triggere
 HANDLE g_instanceMutex = nullptr;                  // single-instance guard, released before an update relaunch
 ur::IgnoreRules g_ignore;                          // rules in effect
 std::vector<std::string> g_ignoreLines;            // as the user wrote them, kept in the workspace db
-std::atomic<std::size_t> g_scanTargetsDenied{0};
+std::atomic<std::size_t> g_scanTargetsDenied{0}, g_catchCaught{0}, g_catchPasses{0};
+std::string g_catchName;      /* catch on start: the name waited for while the scan thread runs */
 std::filesystem::path dataFile(const wchar_t* name);
 std::filesystem::path updatePrefsPath() { return dataFile(L"update.ini"); }
 std::vector<ur::UserPreset> g_userPresets;
@@ -586,7 +612,7 @@ void roundDrop(HWND combo, int field) {
 bool isMode(HWND h) { return h == g_modeUrl || h == g_modeRegex; }
 bool isChip(HWND h) {
     for (HWND t : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath,
-                   g_pDl, g_crap, g_newOnly, g_allInst, g_ignoreChip})
+                   g_pDl, g_crap, g_newOnly, g_allInst, g_ignoreChip, g_inflate, g_pJwt, g_tree, g_catch, g_bySite})
         if (t == h) return true;
     return false;
 }
@@ -741,6 +767,7 @@ void applyUserPreset(const ur::UserPreset& p) {
     setChecked(g_pEmail, p.email); setChecked(g_pIpv4, p.ipv4);
     setChecked(g_pIpv6, p.ipv6); setChecked(g_pGuid, p.guid);
     setChecked(g_pApi, p.apiKey); setChecked(g_pPath, p.filepath); setChecked(g_pDl, p.download);
+    setChecked(g_inflate, p.inflate); setChecked(g_pJwt, p.jwt);
     SetWindowTextW(g_custom, p.custom ? widen(p.pattern).c_str() : L"");
     g_activePreset = p.name;
     setRegexMode();
@@ -751,14 +778,14 @@ void applyUserPreset(const ur::UserPreset& p) {
 enum : int {
     PE_LIST = 5000, PE_NAME, PE_DESC, PE_REGEX, PE_NEW, PE_DELETE, PE_VALIDATE, PE_SAVE, PE_USE, PE_CLOSE,
     PE_ASCII, PE_UTF16, PE_HEX, PE_BASE64, PE_ESCAPED, PE_CUSTOM, PE_EMAIL, PE_IPV4, PE_IPV6,
-    PE_GUID, PE_APIKEY, PE_FILEPATH, PE_DOWNLOAD, PE_SAMPLE, PE_TEST, PE_ADD_PROFILE,
+    PE_GUID, PE_APIKEY, PE_FILEPATH, PE_DOWNLOAD, PE_INFLATE, PE_JWT, PE_SAMPLE, PE_TEST, PE_ADD_PROFILE,
     PE_POSITIVE, PE_NEGATIVE, PE_RUN_CASES, PE_T_PRESETS, PE_T_NAME, PE_T_DESC, PE_T_REGEX,
     PE_T_DECODERS, PE_T_MODES, PE_STATUS, PE_T_SAMPLE, PE_T_POSITIVE, PE_T_NEGATIVE, PE_UP, PE_DOWN, PE_SORT
 };
 
 HWND g_pe = nullptr, g_peList, g_peName, g_peDesc, g_peRegex, g_peStatus;
 HWND g_peAscii, g_peUtf16, g_peHex, g_peBase64, g_peEscaped, g_peCustom, g_peEmail, g_peIpv4, g_peIpv6;
-HWND g_peGuid, g_peApi, g_pePath, g_peDownload;
+HWND g_peGuid, g_peApi, g_pePath, g_peDownload, g_peInflate, g_peJwt;
 HWND g_peSample, g_pePositive, g_peNegative;
 int g_peIndex = -1;
 bool g_peLoading = false;
@@ -796,6 +823,7 @@ void peRead() {
     p.ipv4 = peCheck(g_peIpv4); p.ipv6 = peCheck(g_peIpv6);
     p.guid = peCheck(g_peGuid); p.apiKey = peCheck(g_peApi);
     p.filepath = peCheck(g_pePath); p.download = peCheck(g_peDownload);
+    p.inflate = peCheck(g_peInflate); p.jwt = peCheck(g_peJwt);
 }
 
 void peShow(int i) {
@@ -814,6 +842,7 @@ void peShow(int i) {
     peCheck(g_peIpv4, p.ipv4); peCheck(g_peIpv6, p.ipv6);
     peCheck(g_peGuid, p.guid); peCheck(g_peApi, p.apiKey);
     peCheck(g_pePath, p.filepath); peCheck(g_peDownload, p.download);
+    peCheck(g_peInflate, p.inflate); peCheck(g_peJwt, p.jwt);
     g_peLoading = false;
     SendMessageW(g_peList, LB_SETCURSEL, i, 0);
     SetWindowTextW(g_peStatus, p.validated ? L"Regex status: validated" : L"Regex status: not validated");
@@ -893,6 +922,7 @@ void peLayout(HWND h, int cw, int ch) {
         {PE_T_REGEX, 220, 102 + fd, w, 20}, {PE_REGEX, 220, 124 + fd, w, fr},
         {PE_T_DECODERS, 220, 136 + a, w, 20}, {PE_ASCII, 220, 158 + a, 90, 24}, {PE_UTF16, 315, 158 + a, 90, 24},
         {PE_HEX, 410, 158 + a, 90, 24}, {PE_BASE64, 505, 158 + a, 100, 24}, {PE_ESCAPED, 600, 158 + a, 90, 24},
+        {PE_INFLATE, 695, 158 + a, 100, 24}, {PE_JWT, 505, 242 + a, 90, 24},
         {PE_T_MODES, 220, 192 + a, w, 20}, {PE_CUSTOM, 220, 214 + a, 90, 24}, {PE_EMAIL, 315, 214 + a, 90, 24},
         {PE_IPV4, 410, 214 + a, 90, 24}, {PE_IPV6, 505, 214 + a, 90, 24}, {PE_GUID, 600, 214 + a, 90, 24},
         {PE_APIKEY, 220, 242 + a, 90, 24}, {PE_FILEPATH, 315, 242 + a, 90, 24}, {PE_DOWNLOAD, 410, 242 + a, 100, 24},
@@ -935,6 +965,8 @@ LRESULT CALLBACK PresetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_peApi = peCtl(h, L"BUTTON", L"API key", PE_APIKEY, BS_AUTOCHECKBOX);
         g_pePath = peCtl(h, L"BUTTON", L"File path", PE_FILEPATH, BS_AUTOCHECKBOX);
         g_peDownload = peCtl(h, L"BUTTON", L"Download", PE_DOWNLOAD, BS_AUTOCHECKBOX);
+        g_peInflate = peCtl(h, L"BUTTON", L"gzip/zlib", PE_INFLATE, BS_AUTOCHECKBOX);
+        g_peJwt = peCtl(h, L"BUTTON", L"JWT", PE_JWT, BS_AUTOCHECKBOX);
         g_peStatus = peCtl(h, L"STATIC", L"Regex status: not validated", PE_STATUS, 0);
         peCtl(h, L"STATIC", L"Test text: one candidate per line (patterns only)", PE_T_SAMPLE, 0);
         g_peSample = peCtl(h, L"EDIT", L"", PE_SAMPLE,
@@ -1026,7 +1058,7 @@ LRESULT CALLBACK PresetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 for (auto [control, on] : {std::pair{g_ascii, p.ascii}, {g_utf16, p.utf16},
                      {g_hex, p.hex}, {g_b64, p.base64}, {g_esc, p.escaped}, {g_pEmail, p.email}, {g_pIpv4, p.ipv4},
                      {g_pIpv6, p.ipv6}, {g_pGuid, p.guid}, {g_pApi, p.apiKey},
-                     {g_pPath, p.filepath}, {g_pDl, p.download}})
+                     {g_pPath, p.filepath}, {g_pDl, p.download}, {g_inflate, p.inflate}, {g_pJwt, p.jwt}})
                     if (on) setChecked(control, true);
             }
             SetWindowTextW(g_peStatus, (L"Active profile: " + std::to_wstring(g_profileNames.size()) + L" presets").c_str());
@@ -1129,10 +1161,11 @@ void showAbout() {
     std::string s;
     s += "StringRipper " STRINGRIPPER_VERSION "  by Akustikrausch\r\n";
     s += "build " UR_STR(STRINGRIPPER_BUILD) "  " __DATE__ "\r\n\r\n";
-    s += "URLs and regex out of a process or files.\r\n";
+    s += "URLs and regex out of a process, its children or files.\r\n";
     s += "Win32, C++20, static CRT, one exe, no DLLs.\r\n";
     s += "Scan on up to 16 workers. URL match hand-rolled, regex via std::regex.\r\n";
-    s += "ASCII/ANSI/UTF-8, UTF-16, Base64, Hex.\r\n";
+    s += "ASCII/ANSI/UTF-8, UTF-16, Base64, Hex, escaped, gzip/zlib (own inflater).\r\n";
+    s += "JWT decode, sites by the Public Suffix List (MPL 2.0, 2026-12-06).\r\n";
     s += "Reader from Akustikrausch's FXChainPlayer.\r\n";
     s += "Settings and workspace: " + narrow(appDataDir().wstring().c_str()) +
          (g_portable ? "  (next to the exe)\r\n\r\n" : "  (exe folder is read-only)\r\n\r\n");
@@ -1353,6 +1386,7 @@ ur::Options gatherOptions() {
     o.base64 = isChecked(g_b64);
     o.hex = isChecked(g_hex);
     o.escaped = isChecked(g_esc);
+    o.inflate = isChecked(g_inflate);
     o.mode = isChecked(g_modeRegex) ? ur::Mode::Regex : ur::Mode::Urls;
     o.dropCrap = isChecked(g_crap);
     if (o.mode == ur::Mode::Regex) {
@@ -1361,6 +1395,7 @@ ur::Options gatherOptions() {
         if (isChecked(g_pIpv6)) o.presets.push_back("ipv6");
         if (isChecked(g_pGuid)) o.presets.push_back("guid");
         if (isChecked(g_pApi)) o.presets.push_back("apikey");
+        if (isChecked(g_pJwt)) o.presets.push_back("jwt");
         if (isChecked(g_pPath)) o.presets.push_back("filepath");
         if (isChecked(g_pDl)) o.presets.push_back("fileurl");
         o.customRegex = narrow(controlText(g_custom).c_str());
@@ -1373,7 +1408,7 @@ ur::Options gatherOptions() {
 void updateModeVisibility() {
     bool regex = isChecked(g_modeRegex);
     int rx = regex ? SW_SHOW : SW_HIDE;
-    for (HWND h : {g_presetLabel, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl,
+    for (HWND h : {g_presetLabel, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl,
                    g_customLabel, g_custom, g_presets, g_presetPick})
         ShowWindow(h, rx);
     ShowWindow(g_urlHint, regex ? SW_HIDE : SW_SHOW);
@@ -1455,7 +1490,7 @@ void applyResultFilter(bool rebuild = true) {
     g_viewResults.clear();
     if (rebuild) {
         const auto& visible = isChecked(g_newOnly) && g_hasComparison ? g_newResults : g_lastResults;
-        g_base = visible;
+        g_base = isChecked(g_bySite) && g_lastMode == ur::Mode::Urls ? ur::groupBySite(visible) : visible;
         g_baseHidden = 0;
         g_baseRows = ur::countFindings(ur::foldDuplicates(g_base));
         if (isChecked(g_ignoreChip) && !g_ignore.empty()) {     /* hidden counted in rows, like the rest of the status */
@@ -1525,6 +1560,13 @@ void onDone(std::vector<ur::Group>* groups) {
         g_statusFull += L" - " + std::to_wstring(g_scanPids.size()) + L" processes";
         if (g_scanTargetsDenied && !g_scanDenied)
             g_statusFull += L", " + std::to_wstring(g_scanTargetsDenied.load()) + L" could not be opened";
+    }
+    if (!g_catchName.empty()) {
+        g_statusFull = g_catchCaught ? L"Caught " + std::to_wstring(g_catchCaught.load()) + L" x " + widen(g_catchName) +
+                                       L" in " + std::to_wstring(g_catchPasses.load()) + (g_catchPasses == 1 ? L" pass: " : L" passes: ") + std::to_wstring(shown) + L" results" +
+                                       (g_cancelFlag ? L"  (cancelled)" : L"")
+                                     : L"Nothing caught: " + widen(g_catchName) + L" did not start.";
+        g_catchName.clear();
     }
     if (g_hasComparison) g_statusFull += L" - " + std::to_wstring(ur::countFindings(g_liveDelta.added)) +
         L" added, " + std::to_wstring(ur::countFindings(g_liveDelta.removed)) +
@@ -1610,17 +1652,35 @@ void doScan() {
         int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
         if (sel >= 0 && sel < (int)g_procsView.size()) { pid = g_procsView[sel].pid; procName = g_procsView[sel].name; }
     }
+    std::string catchName;
+    if (paths.empty() && isChecked(g_catch)) {
+        catchName = ur::presetTrim(narrow(controlText(g_search).c_str()));
+        if (catchName.empty()) catchName = procName;
+        if (catchName.empty()) {
+            MessageBoxW(g_main, L"Type the program name into the process filter (setup*.exe), or pick a process.",
+                        L"Catch on start", MB_ICONINFORMATION);
+            return;
+        }
+        pid = 0;
+    }
     if (pid && isChecked(g_allInst))
         for (const auto& p : g_procsAll) if (_stricmp(p.name.c_str(), procName.c_str()) == 0) pids.push_back(p.pid);
+    if (pid && isChecked(g_tree)) {
+        const auto timed = ur::procSnapshot(true);
+        std::vector<uint32_t> roots = pids.empty() ? std::vector<uint32_t>{pid} : pids;
+        std::unordered_set<uint32_t> seen(pids.begin(), pids.end());
+        for (uint32_t r : roots) for (uint32_t c : ur::descendants(r, timed)) if (seen.insert(c).second) pids.push_back(c);
+    }
     if (pids.size() < 2) pids.clear();
-    if (!pid && paths.empty()) {
+    if (!pid && paths.empty() && catchName.empty()) {
         MessageBoxW(g_main, L"Choose a process, or drop files on the window.", L"StringRipper", MB_ICONINFORMATION);
         return;
     }
 
     g_cancelFlag = false;
     g_scanGate.setPaused(false);
-    std::string source = pids.empty() ? "pid:" + std::to_string(pid) : "name:" + lower(procName);
+    std::string source = !catchName.empty() ? "wait:" + lower(catchName) :
+                         pids.empty() ? "pid:" + std::to_string(pid) : "name:" + lower(procName);
     if (!paths.empty()) {
         std::vector<std::string> names;
         for (const auto& p : paths) {
@@ -1635,6 +1695,7 @@ void doScan() {
     g_scanContext = ur::comparisonContext(source, o) + ur::selectionContext(g_fileSelection);
     g_scanPid = pids.empty() ? pid : 0;
     g_scanPids = pids; g_scanTargetsDenied = 0;
+    g_catchName = catchName; g_catchCaught = 0; g_catchPasses = 0;
     g_progress.reset();
     g_scanError.clear();
     setScanningUi(true);
@@ -1643,6 +1704,31 @@ void doScan() {
     SetTimer(g_main, TIMER_PROGRESS, 120, nullptr);
 
     const auto selection = g_fileSelection;
+    if (!catchName.empty()) {
+        const unsigned every = std::clamp((unsigned)std::wcstoul(controlText(g_monitorInterval).c_str(), nullptr, 10), 1u, 3600u);
+        const bool tree = isChecked(g_tree);
+        g_scanThread = std::thread([detector, catchName, every, tree]() {
+            auto* result = new std::vector<ur::Group>();
+            auto t0 = std::chrono::steady_clock::now();
+            try {
+                auto cancel = [] { return g_cancelFlag.load(); };
+                auto pause = [cancel] { g_scanGate.wait(cancel); };
+                auto run = ur::catchProcesses(*detector, catchName, every * 1000, tree, cancel,
+                    [](const ur::CatchRun& r) {
+                        g_catchCaught = r.caught.size(); g_catchPasses = r.passes;
+                        auto* p = new std::vector<ur::Group>(r.groups);
+                        if (!PostMessageW(g_main, WM_APP_PASS, 0, (LPARAM)p)) delete p;
+                    }, pause);
+                g_catchCaught = run.caught.size(); g_catchPasses = run.passes;
+                *result = std::move(run.groups);
+            } catch (const std::exception& e) { g_scanError = e.what(); }
+            catch (...) { g_scanError = "Unknown error"; }
+            g_elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            g_scanDenied = false; g_scanNeedsElev = false; g_scanDeniedFiles = false;
+            PostMessageW(g_main, WM_APP_DONE, 0, (LPARAM)result);
+        });
+        return;
+    }
     g_scanThread = std::thread([detector, pid, pids, paths, selection]() {
         auto* result = new std::vector<ur::Group>();
         bool denied = false, needsElev = false, fdenied = false;
@@ -1843,6 +1929,7 @@ void wsApplyOptions(const ur::Options& o) {
     setChecked(g_pIpv6, has("ipv6")); setChecked(g_pGuid, has("guid"));
     setChecked(g_pApi, has("apikey")); setChecked(g_pPath, has("filepath"));
     setChecked(g_pDl, has("fileurl")); setChecked(g_crap, o.dropCrap);
+    setChecked(g_pJwt, has("jwt")); setChecked(g_inflate, o.inflate);
     SetWindowTextW(g_custom, widen(o.customRegex).c_str());
     SetWindowTextW(g_presets, o.extraPatterns.empty() ? L"User presets..." : L"Profile loaded...");
     updateModeVisibility(); relayout(g_main);
@@ -2397,21 +2484,136 @@ struct FilterDrop final : IDropTarget {
         return S_OK;
     }
 } g_filterDrop;
+bool putClipboard(const std::string& text);
+/* read-only text: details and process info. Selectable, Copy all, Esc closes */
+enum : int { TX_EDIT = 6500, TX_COPY };
+HWND g_text = nullptr;
+std::wstring g_textBody;
+LRESULT CALLBACK TextProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        darkTitle(h);
+        HWND e = peCtl(h, L"EDIT", g_textBody.c_str(), TX_EDIT, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL);
+        SendMessageW(e, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+        SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(8), S(8)));
+        peCtl(h, L"BUTTON", L"Copy all", TX_COPY, BS_PUSHBUTTON);
+        peCtl(h, L"BUTTON", L"Close", IDCANCEL, BS_DEFPUSHBUTTON);
+        return 0;
+    }
+    case WM_SIZE: {
+        const int w = LOWORD(lp), ht = HIWORD(lp);
+        MoveWindow(GetDlgItem(h, TX_EDIT), S(14), S(14), w - S(28), ht - S(70), TRUE);
+        MoveWindow(GetDlgItem(h, TX_COPY), w - S(14) - S(104) - S(10) - S(104), ht - S(44), S(104), S(30), TRUE);
+        MoveWindow(GetDlgItem(h, IDCANCEL), w - S(14) - S(104), ht - S(44), S(104), S(30), TRUE);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = {S(420), S(300)}; return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        if (LOWORD(wp) == TX_COPY) { putClipboard(narrow(g_textBody.c_str())); return 0; }
+        break;
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        if ((HWND)lp == GetDlgItem(h, TX_EDIT)) { SetTextColor(dc, kText); SetBkColor(dc, kBg2); return (LRESULT)g_bg2Brush; }
+        SetTextColor(dc, kText); SetBkColor(dc, kBg); return (LRESULT)g_bgBrush;
+    }
+    case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)wp, &r, g_bgBrush); return 1; }
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: g_text = nullptr; EnableWindow(g_main, TRUE); SetForegroundWindow(g_main); return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+void showText(const std::wstring& title, std::wstring body, int w = 680, int ht = 520) {
+    if (g_text) DestroyWindow(g_text);
+    g_textBody = std::move(body);
+    WNDCLASSEXW wc{sizeof(wc)}; wc.lpfnWndProc = TextProc;
+    wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = g_bgBrush; wc.lpszClassName = L"StringRipperText";
+    RegisterClassExW(&wc);
+    RECT r{0, 0, S(w), S(ht)};
+    AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    EnableWindow(g_main, FALSE);
+    g_text = CreateWindowExW(0, wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW & ~WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, g_main, nullptr, wc.hInstance, nullptr);
+    if (!g_text) { EnableWindow(g_main, TRUE); return; }
+    ShowWindow(g_text, SW_SHOW); UpdateWindow(g_text);
+}
+std::wstring crlf(const std::string& s) {
+    std::wstring w = widen(s), o;
+    for (wchar_t c : w) { if (c == L'\n') o += L'\r'; o += c; }
+    return o;
+}
+std::wstring tokenTime(int64_t t) {
+    if (t <= 0 || t > 32503680000) return std::to_wstring(t);
+    std::time_t tt = (std::time_t)t; std::tm tm{}; localtime_s(&tm, &tt);
+    wchar_t b[32]; wcsftime(b, 32, L"%Y-%m-%d %H:%M:%S", &tm);
+    return b;
+}
+std::wstring ago(int64_t secs) {
+    const int64_t a = secs < 0 ? -secs : secs;
+    std::wstring n = a < 120 ? std::to_wstring(a) + L" s" : a < 7200 ? std::to_wstring(a / 60) + L" min" :
+                     a < 172800 ? std::to_wstring(a / 3600) + L" h" : std::to_wstring(a / 86400) + L" days";
+    return n;
+}
+
 void showFindingDetails(ur::Finding f) {
-    std::wstring s = L"Value: " + widen(f.value) + L"\r\nGroup: " + widen(f.group) +
-        L"\r\nEncoding: " + widen(ur::encName(f.enc)) + L"\r\nSource: " + widen(f.source);
+    std::wstring s = L"Value:     " + widen(f.value) + L"\r\nGroup:     " + widen(f.group);
+    const std::string host = ur::detail::urlHost(f.value);
+    if (host.find("xn--") != std::string::npos) {
+        const std::string readable = ur::punycodeDecodeHost(host);
+        if (readable != host) s += L"\r\nHost:      " + widen(readable) + L"   (" + widen(host) + L")";
+    }
+    s += L"\r\nEncoding:  " + widen(ur::encName(f.enc)) + L"\r\nSource:    " + widen(f.source);
     if (f.hasOffset) {
-        wchar_t at[40]; _snwprintf_s(at, _TRUNCATE, L"\r\nOffset/address: 0x%llX", (unsigned long long)f.offset);
+        wchar_t at[48]; _snwprintf_s(at, _TRUNCATE, L"\r\nAddress:   0x%llX", (unsigned long long)f.offset);
         s += at;
     }
     if (!f.before.empty() || !f.after.empty())
         s += L"\r\n\r\nContext:\r\n" + widen(f.before) + L"[" + widen(f.value) + L"]" + widen(f.after);
     if (!f.captures.empty()) {
         s += L"\r\n\r\nNamed captures:";
-        for (const auto& [name, value] : f.captures)
-            s += L"\r\n" + widen(name) + L": " + widen(value);
+        for (const auto& [name, value] : f.captures) s += L"\r\n" + widen(name) + L": " + widen(value);
     }
-    MessageBoxW(g_main, s.c_str(), L"Finding details", MB_OK | MB_ICONINFORMATION);
+    if (auto t = ur::findJwt(f.value)) {
+        const int64_t now = (int64_t)std::time(nullptr);
+        s += L"\r\n\r\nTOKEN (JWT, signature not checked)";
+        if (t->hasExp) s += t->exp < now ? L"\r\n  EXPIRED   " + tokenTime(t->exp) + L"  (" + ago(now - t->exp) + L" ago)"
+                                         : L"\r\n  valid until " + tokenTime(t->exp) + L"  (" + ago(t->exp - now) + L" left)";
+        auto line = [&](const wchar_t* k, const std::string& v) { if (!v.empty()) s += L"\r\n  " + std::wstring(k) + widen(v); };
+        line(L"Issuer:    ", t->iss); line(L"Audience:  ", t->aud); line(L"Subject:   ", t->sub);
+        if (t->hasIat) s += L"\r\n  Issued:    " + tokenTime(t->iat);
+        if (t->hasNbf) s += L"\r\n  Not before:" + tokenTime(t->nbf);
+        line(L"Algorithm: ", t->alg); line(L"Type:      ", t->typ); line(L"Token id:  ", t->jti);
+        s += L"\r\n\r\nHeader:\r\n" + crlf(ur::prettyJson(t->header)) + L"\r\n\r\nPayload:\r\n" + crlf(ur::prettyJson(t->payload));
+    }
+    showText(L"Finding details", s);
+}
+
+/* process info: path, parent, start, user, bitness, command line, environment */
+void showProcInfo() {
+    const uint32_t pid = selectedPid();
+    if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Info", MB_ICONINFORMATION); return; }
+    const auto i = ur::procInfo(pid);
+    const std::wstring nr = L"not readable";
+    auto v = [&](const std::string& x) { return x.empty() ? nr : widen(x); };
+    std::wstring s = L"Name:        " + v(i.name) + L"\r\nPid:         " + std::to_wstring(pid) +
+        L"\r\nPath:        " + v(i.path) +
+        L"\r\nParent:      " + (i.parent ? (i.parentName.empty() ? L"pid " + std::to_wstring(i.parent) + L" (exited)"
+                                                                 : widen(i.parentName) + L" (pid " + std::to_wstring(i.parent) + L")") : L"none") +
+        L"\r\nStarted:     " + v(i.started) + L"\r\nUser:        " + v(i.user) +
+        L"\r\nBitness:     " + (i.bits ? std::to_wstring(i.bits) + L"-bit" : nr) +
+        L"\r\n\r\nCommand line:\r\n" + v(i.cmdline) +
+        L"\r\n\r\nEnvironment (" + (i.env.empty() ? nr : std::to_wstring(i.env.size()) + L" variables") + L"):";
+    for (const auto& e : i.env) s += L"\r\n" + widen(e);
+    if (!i.opened) s += L"\r\n\r\nWindows does not let this user open the process; start StringRipper as administrator for more.";
+    showText(widen(i.name.empty() ? "pid " + std::to_string(pid) : i.name) + L" (pid " + std::to_wstring(pid) + L")", s, 720, 620);
+}
+
+void updateSourceHint() {
+    if (!g_chosenPaths.empty()) return;
+    SetWindowTextW(g_srcInfo, isChecked(g_catch)
+        ? L"Scan waits for the filter name (setup*.exe) and follows each new one until it exits."
+        : L"Drop files or folders on the window, or scan the selected process.");
 }
 /* byte inspector: offsets, hex and ASCII in three panes that scroll together,
    so a selection in one pane copies (or drags) only that pane's text. Starts
@@ -2792,16 +2994,17 @@ void layout(int cw, int ch) {
     MoveWindow(g_file, right - fw - setW - sp, y, fw, rh, TRUE);
     MoveWindow(g_settingsButton, right - setW, y, setW, rh, TRUE);
     y += rh + S(5);
-    int aiw = textW(g_allInst, g_font) + S(24), kw = textW(g_kill, g_font) + S(26), dmw = textW(g_dump, g_font) + S(26);
+    int inw = textW(g_info, g_font) + S(26), kw = textW(g_kill, g_font) + S(26), dmw = textW(g_dump, g_font) + S(26);
     MoveWindow(g_kill, right - kw, y, kw, rh, TRUE);
     MoveWindow(g_dump, right - kw - sp - dmw, y, dmw, rh, TRUE);
-    MoveWindow(g_allInst, right - kw - sp - dmw - sp - aiw, y, aiw, rh, TRUE);
-    MoveWindow(g_source, m + S(6), y + S(4), cw - m * 2 - S(12) - aiw - dmw - kw - sp * 3, S(360), TRUE);   // 360 = dropdown height
+    MoveWindow(g_info, right - kw - sp - dmw - sp - inw, y, inw, rh, TRUE);
+    MoveWindow(g_source, m + S(6), y + S(4), cw - m * 2 - S(12) - inw - dmw - kw - sp * 3, S(360), TRUE);   // 360 = dropdown height
     { RECT cr2; GetWindowRect(g_source, &cr2); MapWindowPoints(nullptr, g_main, (POINT*)&cr2, 2);
       InflateRect(&cr2, S(6), S(4)); g_fields[1] = cr2; }
     y += rh + hg;
-    MoveWindow(g_srcInfo, m, y, cw - m * 2, lh, TRUE);
-    y += lh + gap;
+    const int ix = flow({g_allInst, g_tree, g_catch}, m, y, S(24));
+    MoveWindow(g_srcInfo, ix + sp, y + S(3), right - ix - sp, lh, TRUE);
+    y += rh + gap;
 
     // WHAT TO FIND
     MoveWindow(g_secFind, m, y, S(200), hh, TRUE); y += hh + hg;
@@ -2816,7 +3019,7 @@ void layout(int cw, int ch) {
     MoveWindow(g_urlHint, cx + sp, dy + S(3), right - cx - sp, lh, TRUE);
     int lw = textW(g_customLabel, g_font) + sp;
     MoveWindow(g_presetLabel, m, dy + S(4), lw, lh, TRUE);
-    flow({g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl}, m + lw + sp, dy, S(24));
+    flow({g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl}, m + lw + sp, dy, S(24));
     const int cy = dy + rh + hg;
     MoveWindow(g_customLabel, m, cy + S(4), lw, lh, TRUE);
     g_fields[2] = { m + lw + sp, cy, right, cy + rh };
@@ -2832,7 +3035,7 @@ void layout(int cw, int ch) {
 
     // DECODE
     MoveWindow(g_secDecode, m, y, S(200), hh, TRUE); y += hh + hg;
-    flow({g_ascii, g_utf16, g_b64, g_hex, g_esc}, m, y, S(24));
+    flow({g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate}, m, y, S(24));
     y += rh + gap;
 
     // scan bar
@@ -2849,12 +3052,13 @@ void layout(int cw, int ch) {
     int nw = textW(g_newOnly, g_font) + S(26);
     int iw = textW(g_ignoreChip, g_font) + S(26);
     int ww = textW(g_workspace, g_font) + S(26);
-    int dw = textW(g_dashboard, g_font) + S(26);
+    int dw = textW(g_dashboard, g_font) + S(26), bw = textW(g_bySite, g_font) + S(26);
     MoveWindow(g_newOnly, right - nw, y, nw, rh, TRUE);
     MoveWindow(g_ignoreChip, right - nw - sp - iw, y, iw, rh, TRUE);
     MoveWindow(g_workspace, right - nw - sp - iw - sp - ww, y, ww, rh, TRUE);
     MoveWindow(g_dashboard, right - nw - sp - iw - sp - ww - sp - dw, y, dw, rh, TRUE);
-    g_fields[3].right = right - nw - sp - iw - sp - ww - sp - dw - sp;
+    MoveWindow(g_bySite, right - nw - sp - iw - sp - ww - sp - dw - sp - bw, y, bw, rh, TRUE);
+    g_fields[3].right = right - nw - sp - iw - sp - ww - sp - dw - sp - bw - sp;
     MoveWindow(g_filter, m + sw + sp + S(6), y + S(4),
         g_fields[3].right - m - sw - sp - S(12), rh - S(8), TRUE);
     y += rh + hg;
@@ -3204,7 +3408,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_file = mkPush(hwnd, L"File...", ID_FILE);
         g_settingsButton = mkPush(hwnd, L"Scan settings...", ID_SCAN_SETTINGS);
         g_allInst = mkChip(hwnd, L"All instances", ID_ALL_INSTANCES);
-        setChecked(g_allInst, false);
+        g_tree = mkChip(hwnd, L"With children", ID_TREE);
+        g_catch = mkChip(hwnd, L"Catch on start", ID_CATCH);
+        for (HWND h : {g_allInst, g_tree, g_catch}) setChecked(h, false);
+        g_info = mkPush(hwnd, L"Info...", ID_INFO);
         g_dump = mkPush(hwnd, L"Dump...", ID_DUMP);
         g_kill = mkPush(hwnd, L"Kill...", ID_KILL);
         g_srcInfo = mkStatic(hwnd, L"Drop files or folders on the window, or scan the selected process.");
@@ -3224,9 +3431,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_pIpv6 = mkChip(hwnd, L"IPv6", ID_P_IPV6);
         g_pGuid = mkChip(hwnd, L"GUID", ID_P_GUID);
         g_pApi = mkChip(hwnd, L"API key", ID_P_APIKEY);
+        g_pJwt = mkChip(hwnd, L"JWT", ID_P_JWT);
         g_pPath = mkChip(hwnd, L"File path", ID_P_PATH);
         g_pDl = mkChip(hwnd, L"Download", ID_P_DL);
-        for (HWND h : {g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl}) setChecked(h, h == g_pEmail);
+        for (HWND h : {g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl}) setChecked(h, h == g_pEmail);
         g_customLabel = mkStatic(hwnd, L"Custom:");
         g_custom = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_CUSTOM, nullptr, nullptr);
@@ -3245,7 +3453,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_b64 = mkChip(hwnd, L"Base64", ID_ENC_B64);
         g_hex = mkChip(hwnd, L"Hex", ID_ENC_HEX);
         g_esc = mkChip(hwnd, L"Escaped", ID_ENC_ESC);
-        for (HWND h : {g_ascii, g_utf16, g_b64, g_hex, g_esc}) setChecked(h, true);
+        g_inflate = mkChip(hwnd, L"gzip/zlib", ID_ENC_INFLATE);
+        for (HWND h : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate}) setChecked(h, true);
 
         g_scan = mkPush(hwnd, L"Scan", ID_SCAN);
         g_pause = mkPush(hwnd, L"Pause", ID_PAUSE);
@@ -3263,6 +3472,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)L"Filter results...");
         g_newOnly = mkChip(hwnd, L"New only", ID_NEW_ONLY);
         g_ignoreChip = mkChip(hwnd, L"Ignore list", ID_IGNORE);
+        g_bySite = mkChip(hwnd, L"By site", ID_BY_SITE);
+        setChecked(g_bySite, false);
         setChecked(g_ignoreChip, true);
         g_workspace = mkPush(hwnd, L"Workspace...", ID_WORKSPACE);
         g_dashboard = mkPush(hwnd, L"Dashboard", ID_DASHBOARD);
@@ -3355,6 +3566,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t s[128];
             if (g_cancelFlag) wcscpy_s(s, L"Cancelling...");
             else if (g_scanGate.paused()) wcscpy_s(s, L"Paused");
+            else if (!g_catchName.empty() && g_catchCaught)
+                _snwprintf_s(s, _TRUNCATE, L"Caught %zu, pass %zu, %zu results. Scanning while it runs...",
+                             g_catchCaught.load(), g_catchPasses.load(), ur::countFindings(g_lastResults));
+            else if (!g_catchName.empty())
+                _snwprintf_s(s, _TRUNCATE, L"Waiting for %s to start... Cancel stops.", widen(g_catchName).c_str());
             else if (g_progress.planning) wcscpy_s(s, L"Preparing scan...");
             else _snwprintf_s(s, _TRUNCATE, L"%s %.2f%%  (%.2f / %.2f MiB)%s",
                 g_progress.merging ? L"Finalizing..." : L"Scanning...",
@@ -3479,8 +3695,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_NEW_ONLY:
             setChecked(g_newOnly, !isChecked(g_newOnly)); applyResultFilter(); break;
         case ID_ALL_INSTANCES: setChecked(g_allInst, !isChecked(g_allInst)); break;
+        case ID_TREE: setChecked(g_tree, !isChecked(g_tree)); break;
+        case ID_CATCH: setChecked(g_catch, !isChecked(g_catch)); updateSourceHint(); break;
+        case ID_BY_SITE: setChecked(g_bySite, !isChecked(g_bySite)); applyResultFilter(); break;
+        case ID_INFO: showProcInfo(); break;
         case ID_IGNORE: setChecked(g_ignoreChip, !isChecked(g_ignoreChip)); applyResultFilter(); break;
         case ID_ENC_ASCII: case ID_ENC_UTF16: case ID_ENC_B64: case ID_ENC_HEX: case ID_ENC_ESC:
+        case ID_ENC_INFLATE: case ID_P_JWT:
         case ID_P_EMAIL: case ID_P_IPV4: case ID_P_IPV6:
         case ID_P_GUID: case ID_P_APIKEY: case ID_P_PATH: case ID_P_DL: case ID_CRAP: {
             HWND c = (HWND)lp;
@@ -3581,6 +3802,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_DONE:
         onDone((std::vector<ur::Group>*)lp);
         return 0;
+    case WM_APP_PASS: {
+        std::unique_ptr<std::vector<ur::Group>> groups((std::vector<ur::Group>*)lp);
+        if (!g_scanning || g_catchName.empty()) return 0;
+        g_lastResults = std::move(*groups);
+        ur::resolveDownloadHosts(g_lastResults);
+        g_statusFull.clear();
+        applyResultFilter();
+        return 0;
+    }
     case WM_APP_DUMP_DONE: {
         if (g_dumpThread.joinable()) g_dumpThread.join();
         EnableWindow(g_dump, !g_scanning); InvalidateRect(g_dump, nullptr, TRUE);
@@ -3670,6 +3900,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               if (pending.wParam == 0) free((wchar_t*)pending.lParam); }
         { MSG pending{};
           while (PeekMessageW(&pending, hwnd, WM_APP_DONE, WM_APP_DONE, PM_REMOVE))
+              delete (std::vector<ur::Group>*)pending.lParam;
+          while (PeekMessageW(&pending, hwnd, WM_APP_PASS, WM_APP_PASS, PM_REMOVE))
               delete (std::vector<ur::Group>*)pending.lParam; }
         KillTimer(hwnd, TIMER_PROGRESS);
         KillTimer(hwnd, TIMER_PROCS);
@@ -3730,7 +3962,7 @@ int runGui(HINSTANCE hInst) {
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {    /* Esc closes what has nothing to save */
             HWND root = GetAncestor(m.hwnd, GA_ROOT);
-            if (root && (root == g_inspector || root == g_dashboardWindow || root == g_ws)) { PostMessageW(root, WM_CLOSE, 0, 0); continue; }
+            if (root && (root == g_inspector || root == g_dashboardWindow || root == g_ws || root == g_text)) { PostMessageW(root, WM_CLOSE, 0, 0); continue; }
         }
         if (g_pe && IsDialogMessageW(g_pe, &m)) continue;
         if (IsDialogMessageW(g_main, &m)) continue;

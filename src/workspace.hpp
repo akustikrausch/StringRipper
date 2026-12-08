@@ -108,6 +108,7 @@ inline std::string serializeJob(const ScanJob& j) {
     for (const auto& [label, pattern] : o.extraPatterns)
         s << std::quoted(label) << ' ' << std::quoted(pattern) << ' ';
     s << "ESC " << o.escaped << ' ';
+    if (!o.inflate) s << "INF 0 ";
     return s.str();
 }
 
@@ -153,6 +154,8 @@ inline std::optional<ScanJob> parseJob(const std::string& data) {
         if (!s.eof()) {
             std::string tag;
             if (!(s >> tag >> o.escaped) || tag != "ESC") return std::nullopt;
+            s >> std::ws;
+            if (!s.eof() && (!(s >> tag >> o.inflate) || tag != "INF")) return std::nullopt;
             s >> std::ws;
             if (!s.eof()) return std::nullopt;
         }

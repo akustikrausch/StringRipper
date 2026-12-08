@@ -3,6 +3,8 @@
 #include "../src/scan_core.hpp"
 
 #include <cassert>
+#include <chrono>
+#include <optional>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -50,6 +52,25 @@ static std::vector<ur::Group> run(const ur::Options& o, const std::vector<uint8_
     std::vector<ur::Sink> sinks;
     sinks.push_back(std::move(sink));
     return ur::mergeSinks(sinks);
+}
+static std::vector<uint8_t> bytesOf(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+/* zlib stream: a URL, then `runs` copies of the last byte at 258 each (fixed Huffman) */
+static std::vector<uint8_t> zlibBomb(const std::string& lead, std::size_t runs) {
+    std::vector<uint8_t> o = {0x78, 0x01};
+    uint32_t acc = 0; int nb = 0;
+    auto bits = [&](uint32_t v, int k) { acc |= v << nb; nb += k; while (nb >= 8) { o.push_back(uint8_t(acc)); acc >>= 8; nb -= 8; } };
+    auto code = [&](uint32_t c, int k) { uint32_t r = 0; for (int i = 0; i < k; ++i) r |= ((c >> i) & 1) << (k - 1 - i); bits(r, k); };
+    bits(1, 1); bits(1, 2);
+    for (unsigned char c : lead) c < 144 ? code(0x30 + c, 8) : code(0x190 + c - 144, 9);
+    for (std::size_t i = 0; i < runs; ++i) { code(0xC5, 8); code(0, 5); }
+    code(0, 7);
+    if (nb) o.push_back(uint8_t(acc));
+    return o;
+}
+static const ur::Finding* onlyOne(const std::vector<ur::Group>& g, const std::string& v) {
+    std::size_t n = 0; const ur::Finding* hit = nullptr;
+    for (auto& x : g) for (auto& f : x.items) if (f.value == v) { ++n; hit = &f; }
+    return n == 1 ? hit : nullptr;
 }
 
 int main() {
@@ -203,6 +224,14 @@ int main() {
         det.scan(one.data(), one.size(), "same", s4, 10, true);
         std::vector<ur::Sink> overlap; overlap.push_back(std::move(s3)); overlap.push_back(std::move(s4));
         CHECK(ur::countFindings(ur::mergeSinks(overlap)) == 1, "same source offset is deduplicated");
+        for (int first = 0; first < 2; ++first) {
+            ur::Finding cut{"9.3.1.18", ur::Enc::Ascii, "f", "IPv4", 7, true, "hxt-", "-Dz"};
+            ur::Finding full = cut; full.after = "-DziE1Oc8CJBUysoVGmPTl:Control.A";
+            std::vector<ur::Sink> v(2);
+            v[first].items.push_back(cut); v[1 - first].items.push_back(full);
+            auto g = ur::mergeSinks(v);
+            CHECK(ur::countFindings(g) == 1 && g[0].items[0].after == full.after, "block overlap keeps the full context");
+        }
     }
 
     // Crap filter drops namespace/reserved hosts by default, keeps them when off
@@ -443,17 +472,17 @@ int main() {
     {
         auto bytes = [](const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
         auto only = [](const std::vector<ur::Group>& g, const std::string& v) {
-            std::size_t n = 0; const ur::Finding* hit = nullptr;
-            for (auto& x : g) for (auto& f : x.items) if (f.value == v) { ++n; hit = &f; }
-            return n == 1 ? hit : nullptr;
+            std::size_t n = 0; std::optional<ur::Finding> hit;
+            for (auto& x : g) for (auto& f : x.items) if (f.value == v) { ++n; hit = f; }
+            return n == 1 ? hit : std::nullopt;
         };
         ur::Options o;
         const std::string json = "\x01{\"u\":\"https:\\/\\/cdn.example.com\\/app.zip\"}\x01";
-        auto* fj = only(run(o, bytes(json)), "https://cdn.example.com/app.zip");
+        auto fj = only(run(o, bytes(json)), "https://cdn.example.com/app.zip");
         CHECK(fj && fj->enc == ur::Enc::Escaped && fj->offset == json.find("https"), "JSON-escaped URL found, exact offset");
 
         const std::string pct = "\x01next=https%3A%2F%2Fcdn.example.com%2Fa.zip\x01";
-        auto* fp = only(run(o, bytes(pct)), "https://cdn.example.com/a.zip");
+        auto fp = only(run(o, bytes(pct)), "https://cdn.example.com/a.zip");
         CHECK(fp && fp->offset == pct.find("https"), "percent-encoded URL found, exact offset");
 
         CHECK(only(run(o, bytes("\x01https:\\u002F\\u002Fu.example.com\\u002Fx\x01")), "https://u.example.com/x"),
@@ -468,7 +497,7 @@ int main() {
         auto nestedHits = run(o, bytes(nested));
         CHECK(only(nestedHits, "https://outer.example.com/go?next=https%3A%2F%2Finner.example.org%2Fx"),
               "outer URL with encoded redirect found once");
-        auto* inner = only(nestedHits, "https://inner.example.org/x");
+        auto inner = only(nestedHits, "https://inner.example.org/x");
         CHECK(inner && inner->enc == ur::Enc::Escaped && inner->offset == nested.find("https%3A"),
               "nested encoded URL found with exact offset");
 
@@ -479,7 +508,7 @@ int main() {
         w.push_back(0); w.push_back(0);
         for (unsigned char c : wj) { w.push_back(c); w.push_back(0); }
         w.push_back(0); w.push_back(0);
-        auto* fw = only(run(o, w), "https://w.example.com/z");
+        auto fw = only(run(o, w), "https://w.example.com/z");
         CHECK(fw && fw->offset == 2, "JSON-escaped URL in UTF-16 found, exact offset");
 
         for (bool le : {true, false}) {
@@ -491,7 +520,7 @@ int main() {
             }
             odd.insert(odd.end(), {0xFF, 0xFF});
             auto oddHits = run(o, odd);
-            auto* hit = only(oddHits, url);
+            auto hit = only(oddHits, url);
             CHECK(hit && hit->enc == ur::Enc::Utf16 && hit->offset == 3,
                   le ? "odd-offset UTF-16 LE URL keeps byte offset" : "odd-offset UTF-16 BE URL keeps byte offset");
         }
@@ -518,6 +547,82 @@ int main() {
                         (c->size() % 2) == 0;
         }
         CHECK(clean, "context cut at 32 bytes keeps whole UTF-8 characters");
+    }
+
+
+    // gzip and zlib streams, raw and behind Base64
+    {
+        const std::string z("\x78\xda\xcd\xcb\x3d\x0a\x80\x30\x0c\x40\xe1\xbb\x64\x96\x06\x1c\x7b\x96\x2e\xfd\x49\x6d\x40\x4b\x68\x83\x88\xe2\xdd\xed\xe4\xe0\x09\x9c\xde\xf2\xbd\x0b\x2a\x1d\x0a\x16\x8a\xaa\x74\xeb\xd0\xa1\x17\x36\x8d\x45\xa8\x29\x75\x35\x95\xd4\xe1\x3e\x3b\x64\xa5\xad\xc3\x04\x99\x57\x7a\x07\xc4\x98\xea\x87\xa3\xc7\x60\x4e\x96\x61\xc5\xa7\x41\x7d\x88\x89\xf2\x52\xfe\x5a\xb8\x1f\x49\x1d\x62\x24", 96), gz("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\x4e\x4d\x55\xc8\x28\x29\x29\x28\xb6\xd2\xd7\x4f\xaf\xd2\x2b\xca\x2c\x28\x48\x2d\x2a\x49\x2d\x2e\xd1\xcb\x4b\x2d\xd1\x4f\x4b\x4d\x4d\xd1\xcb\x2a\xce\xcf\x53\x48\xcb\x2f\x52\xc8\xcd\x2f\x4a\x55\x28\xa6\xb9\x06\x00\x4f\xe7\x55\x0f\x93\x00\x00\x00", 72);
+        std::vector<uint8_t> b = {1, 2, 3};
+        b.insert(b.end(), z.begin(), z.end()); b.insert(b.end(), {0, 0, 7}); b.insert(b.end(), gz.begin(), gz.end());
+        ur::Options o;
+        auto g = run(o, b);
+        auto enc = [&](const std::string& v) { for (auto& x : g) for (auto& f : x.items) if (f.value == v) return (int)f.enc; return -1; };
+        CHECK(enc("https://cdn.rippertest.net/a/b.zip") == (int)ur::Enc::Inflated, "URL inside a zlib stream (Inflated)");
+        CHECK(enc("https://api.rippertest.net/v2/items") == (int)ur::Enc::Inflated, "JSON-escaped URL inside a zlib stream");
+        CHECK(enc("https://gz.rippertest.net/feed.json") == (int)ur::Enc::Inflated, "URL inside a gzip stream");
+        bool noOffset = true;
+        for (auto& x : g) for (auto& f : x.items) if (f.enc == ur::Enc::Inflated) noOffset = noOffset && !f.hasOffset;
+        CHECK(noOffset, "inflated hits claim no offset");
+        o.inflate = false;
+        CHECK(run(o, b).empty(), "decoder off: compressed streams stay closed");
+        ur::Options ob;
+        auto g2 = run(ob, bytesOf("\x01" "data=eJwryc9OzVNILFHIKCkpKLbS108yM6nSK8osKEgtKkktLtHLSy3RT0lNLdAvSCzJUMjPLiFVAwDlaSO/\x01"));
+        bool found = false;
+        for (auto& x : g2) for (auto& f : x.items) found |= f.value == "https://b64z.rippertest.net/deep/path" && f.enc == ur::Enc::Inflated;
+        CHECK(found, "zlib stream behind Base64 inflated");
+        std::vector<uint8_t> cut(b.begin(), b.begin() + 3 + 60);
+        run(o, cut);
+        CHECK(true, "cut stream does not break the scan");
+    }
+
+    // many streams that each unpack to megabytes stay cheap
+    {
+        ur::Options o; o.mode = ur::Mode::Regex; o.presets = {"ipv4"};
+        auto one = zlibBomb("\x01host 93.184.1.7 1", 20000);
+        std::vector<uint8_t> buf;
+        for (int i = 0; i < 64; ++i) { buf.push_back(0); buf.insert(buf.end(), one.begin(), one.end()); }
+        const auto t0 = std::chrono::steady_clock::now();
+        auto g = run(o, buf);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  64 streams of 5 MiB each: %.0f ms\n", ms);
+        CHECK(onlyOne(g, "93.184.1.7"), "hit from a bomb stream found once");
+        CHECK(ms < 500, "a block of bomb streams does not stall the scan");
+    }
+
+    // JWT preset
+    {
+        ur::Options o; o.mode = ur::Mode::Regex; o.presets = {"jwt"};
+        auto g = run(o, bytesOf("\x01" "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456\x01"));
+        CHECK(onlyOne(g, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456") && hasGroup(g, "JWT"), "JWT preset finds a bearer token");
+        CHECK(run(o, bytesOf("\x01" "eyJhbGciOiJIUzI1NiJ9 and nothing else\x01")).empty(), "JWT preset needs three parts");
+        for (std::size_t pad : {100, 600, 1500}) {
+            const std::string tok = "eyJhbGciOiJSUzI1NiJ9.eyJ" + std::string(pad, 'x') + "In0." + std::string(342, 'S');
+            CHECK(onlyOne(run(o, bytesOf("\x01token=" + tok + " end\x01")), tok), "long JWT found whole");
+        }
+        CHECK(run(o, bytesOf("\x01xeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc\x01")).empty(), "JWT needs a word start");
+    }
+
+    // hosts with letters beyond ASCII
+    {
+        ur::Options o;
+        auto g = run(o, bytesOf("\x01go to https://www.m\xC3\xBCnchen.de/rathaus now\x01"));
+        CHECK(onlyOne(g, "https://www.m\xC3\xBCnchen.de/rathaus") && hasGroup(g, "www.m\xC3\xBCnchen.de"), "UTF-8 umlaut host");
+        std::vector<uint8_t> w;
+        appendUtf16le(w, "see https://b");
+        w.pop_back(); w.pop_back();
+        w.push_back(0xFC); w.push_back(0);
+        for (char c : std::string("cher.de/x ok")) { w.push_back((uint8_t)c); w.push_back(0); }
+        w.push_back(0); w.push_back(0);
+        CHECK(onlyOne(run(o, w), "https://b\xC3\xBC" "cher.de/x"), "UTF-16 umlaut host");
+        CHECK(run(o, bytesOf("\x01http://\xC3\xBC\xC3\xBC/x\x01")).empty(), "no TLD, no URL");
+        /* prose glued on after an ASCII TLD is not part of the host */
+        auto ja = run(o, bytesOf("\x01\xE8\xA9\xB3\xE3\x81\x97\xE3\x81\x8F\xE3\x81\xAF" "https://example.jp\xE3\x82\x92\xE3\x81\x94\xE8\xA6\xA7\xE3\x81\x8F\xE3\x81\xA0\xE3\x81\x95\xE3\x81\x84\x01"));
+        CHECK(onlyOne(ja, "https://example.jp") && hasGroup(ja, "example.jp"), "Japanese prose after the TLD");
+        auto de = run(o, bytesOf("\x01Siehe https://www.beispiel.de\xC3\x84nderungen hier\x01"));
+        CHECK(onlyOne(de, "https://www.beispiel.de"), "umlaut word glued to the TLD");
+        CHECK(onlyOne(run(o, bytesOf("\x01see http://shop.rippertest.com\xC3\xA9t\xC3\xA9 x\x01")), "http://shop.rippertest.com"), "accented word glued to .com");
+        CHECK(onlyOne(run(o, bytesOf("\x01https://www.b\xC3\xBC" "cher.de:8080/x\x01")), "https://www.b\xC3\xBC" "cher.de:8080/x"), "umlaut host with port");
     }
 
     std::printf(failures ? "\n%d FAILURE(S)\n" : "\nALL PASS\n", failures);

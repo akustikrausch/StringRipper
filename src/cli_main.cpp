@@ -27,11 +27,11 @@ static void usage() {
         "  stringripper --folder PATH ...\n\n"
         "Options:\n"
         "  --regex PAT      regex mode with a custom ECMAScript pattern\n"
-        "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,filepath,fileurl\n"
+        "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,jwt,filepath,fileurl\n"
         "  --scheme LIST    URL mode: only these schemes (e.g. http,https)\n"
         "  --icase          case-insensitive matching\n"
         "  --no-crap        URL mode: keep placeholder/namespace hosts too\n"
-        "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped   turn off a decoder\n"
+        "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped --no-inflate   turn off a decoder\n"
         "  --ignore RULE    hide a host (and its subdomains), a *glob* or =exact value; repeatable\n"
         "  --out FILE       write results to FILE\n\n"
         "  --format TYPE    txt (default), csv, json or sqlite\n"
@@ -48,7 +48,7 @@ static void usage() {
         "  --user-preset NAME       load a saved regex user preset\n"
         "  --list-user-presets      list saved preset names and exit\n"
         "  --presets-file PATH      INI location (default: next to executable)\n\n"
-        "Process scanning (--pid) is Windows-only; use StringRipper.exe there.\n");
+        "Process scanning (--pid, --name, --wait, --tree) is Windows-only; use StringRipper.exe there.\n");
 }
 
 int main(int argc, char** argv) {

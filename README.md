@@ -6,11 +6,17 @@ Small Windows tool for ripping strings out of running processes, files or whole 
 
 Give it a process and it digs through readable memory looking for URLs or whatever regex you throw at it. Works with ASCII/ANSI/UTF-8, UTF-16 LE/BE and also unwraps one layer of Base64, hex or escaping along the way. So `https:\/\/`, `https%3A%2F%2F` and `\u002F` from JSON blobs and query strings come out as plain URLs.
 
-Umlauts and other non-ASCII letters stay inside the string, `C:\Users\Jürgen\...` comes out whole instead of cut at the ü. UTF-8, ANSI and UTF-16 alike. Same in URLs: a path like `/ufs/Pulsación.rar` keeps its `ó`, also in the Download preset. Host names stay ASCII. A lone non-ASCII word with nothing ASCII around it is still missed, that keeps random memory from turning into fake text.
+gzip and zlib streams get unpacked too, in memory and files, also when they hide behind Base64. Programs love to keep JSON replies and configs compressed, `strings` only sees noise there. Own inflater, no extra library, 4 MiB per stream, the hits say `Inflated`. zlib needs the usual 32 KiB window header (`78 xx`).
+
+Umlauts and other non-ASCII letters stay inside the string, `C:\Users\Jürgen\...` comes out whole instead of cut at the ü. UTF-8, ANSI and UTF-16 alike. Same in URLs: a path like `/ufs/Pulsación.rar` keeps its `ó`, also in the Download preset. Host names too: `https://www.münchen.de/` is found (other scripts in UTF-8 text), and `xn--` hosts show their readable form in the details. A lone non-ASCII word with nothing ASCII around it is still missed, that keeps random memory from turning into fake text.
 
 **All instances** scans every process with the selected name in one go. Browsers like to spawn twenty of them. Each hit then says which pid it came from.
 
-Memory hits also say where they sat: `app.dll .rdata`, `mapped foo.dat`, `stack`, `heap` or `private`. It's part of the source, so the filter box finds them. `heap` means the process heaps' base segments, everything else unnamed stays `private`.
+**With children** scans the selected process and everything it started below it, whatever those are called. Launchers and installers do their real work in child processes.
+
+**Catch on start** is for the programs that are gone before you can click them: installers, updaters, helpers. Type the name into the process filter (`setup*.exe`, `.exe` optional), switch it on and hit Scan. StringRipper watches every 100 ms, scans each new instance the moment it shows up and again every Live interval until it exits. All passes add up and the results stay when it is gone. With **With children** on it also follows whatever the caught program starts, after it quit too: a setup that hands over to its child and exits is still covered. Cancel stops the wait.
+
+Memory hits also say where they sat: `app.dll .rdata`, `mapped foo.dat`, `stack`, `heap`, `cmdline`, `env` or `private`. It's part of the source, so the filter box finds them. `cmdline` and `env` are the process's own command line and environment block, where launchers like to pass URLs and tokens. `heap` means the process heaps' base segments, everything else unnamed stays `private`.
 
 One portable exe. No installer, no DLL mess. Really portable: workspace, update settings and presets live in a `data` folder next to the exe (`workspace.sqlite`, `update.ini`, `regex-user-presets.ini`), so the folder is the whole install. Copy it to a stick and everything comes along. In a folder you can't write to (Program Files) it uses `%LOCALAPPDATA%\StringRipper\data`, About tells you which. Older layouts move in on first start: the 1.3.0 files next to the exe and a dropped-in `regex-user-presets.ini` go into `data`, 1.2.x app data is copied once.
 
@@ -21,7 +27,9 @@ Read-window overlap keeps a hit whole instead of adding a cut-off twin. Hits fro
 URL mode knows http/https, ftp, ws, rtsp, rtmp, mms, udp etc. I made the URL detector a bit picky on purpose. The host has to look real, so random memory garbage containing `://` doesn't flood the results.
 Long text runs are searched too; URL schemes survive stray prefix letters, encoded URLs inside redirect links are found, and UTF-16 is read at either byte alignment.
 
-Regex mode has presets for the usual stuff: email, IPv4/IPv6, GUIDs, API keys, file paths, download URLs... or give it your own ECMAScript regex.
+Regex mode has presets for the usual stuff: email, IPv4/IPv6, GUIDs, API keys, JWTs, file paths, download URLs... or give it your own ECMAScript regex.
+
+Any hit holding a JWT, also one tucked into a URL as `?access_token=...`, gets it decoded in its details: issuer, audience, subject, issued and expiry in local time, expired or not, header and payload as readable JSON. The signature is not checked and nothing goes anywhere.
 
 ## User presets
 
@@ -47,7 +55,7 @@ ESCAPED=1
 Custom=1
 ```
 
-`Email`, `IPv4`, `IPv6`, `GUID`, `APIKey`, `Filepath` and `Download` switch the built-in patterns on (1) or off (0).
+`Email`, `IPv4`, `IPv6`, `GUID`, `APIKey`, `JWT`, `Filepath` and `Download` switch the built-in patterns on (1) or off (0), `INFLATE` the gzip/zlib decoder (on when missing).
 
 ## Workspace
 
@@ -76,14 +84,18 @@ All results sit in one list, no pages, and it stays quick with a few hundred tho
 
 URL mode and regex mode keep their own results and their own filter text, switching shows each mode's last scan with the filter you left there.
 
+**By site** groups URL hosts under their registrable domain, so `cdn1.example.com`, `api.example.com` and `static.example.com` land in one `example.com` group and `a.b.example.co.uk` in `example.co.uk`. The Public Suffix List decides, `alice.github.io` and `bob.github.io` stay apart. Filter, Copy all and exports follow what you see.
+
 **Copy all** sits right of the count on every group header: one click copies every value the list shows for that host, once each, one per line. Same thing in the header's right-click menu.
 
 Filter by value, pattern, source or encoding, or drag a row onto the filter field: a row gives its value, a group header its host. The filter takes text dropped from anywhere, also a selection from the byte inspector.
 
 | | |
 |---|---|
-| ![URLs unwrapped from JSON escapes, percent-encoding, Base64 and hex](docs/img/decoders.png) | ![Regex mode with presets and the preset dropdown](docs/img/regex.png) |
-| Decoders: escaped, percent-encoded, Base64 and hex URLs come out plain | Regex mode: presets, your own pattern, the preset dropdown |
+| ![URLs unwrapped from JSON escapes, percent-encoding, Base64, hex and gzip/zlib](docs/img/decoders.png) | ![The same hits grouped by site under one registrable domain](docs/img/by-site.png) |
+| Decoders: escaped, percent-encoded, Base64, hex and inflated URLs come out plain, umlaut hosts stay readable | By site: every host of one domain in one group |
+| ![Regex mode with presets and the preset dropdown](docs/img/regex.png) | ![Finding details with a decoded JWT](docs/img/jwt-details.png) |
+| Regex mode: presets, your own pattern, the preset dropdown | Details: a JWT decoded, issuer, audience, expiry in local time |
 
 ![Byte inspector with offset, hex and ASCII panes and the hit marked](docs/img/inspector.png)
 
@@ -91,9 +103,11 @@ Filter by value, pattern, source or encoding, or drag a row onto the filter fiel
 
 Bottom right, next to About, a small meter shows the whole system's CPU and GPU load, updated once a second. Hover it to see how much of that is StringRipper itself.
 
+**Info...** shows the selected process: image path, parent, start time, user, 32/64-bit, the full command line and every environment variable, selectable, with Copy all.
+
 **Dump...** saves the selected process as a full-memory minidump (`.dmp`, opens in WinDbg or Visual Studio, and StringRipper scans it like any file). **Kill...** ends the selected process after asking. Windows' own core processes (System, csrss, lsass, winlogon and friends) are refused outright, other programs from the Windows folder and services get a second warning that defaults to No.
 
-Esc closes the inspector, dashboard, workspace and details; windows with Save or Apply stay open.
+Esc closes the inspector, dashboard, workspace, details and info; windows with Save or Apply stay open.
 
 ## Regex limits
 
@@ -126,7 +140,7 @@ It gets compiled from an FXChainPlayer checkout, it's not copied into this repo.
 
 The actual StringRipper side is pretty small: `scan_driver.hpp` throws the work over a pool of `cores - 2` (at least one, capped at 16), and `scan_core.hpp` does the detection. URLs use my own scanner, `std::regex` is only used for regex patterns.
 
-On my 32 core machine I currently get around 277 MB/s scanning URLs and ~37 MB/s with regex. Good enough for ripping through some rather stupidly large processes :)
+On my 32 core machine I currently get around 277 MB/s scanning URLs and ~37 MB/s with regex. Good enough for ripping through some rather stupidly large processes :) Packed data costs what its unpacked text costs: a folder full of `.gz` changelogs takes longer with regex because there is suddenly a lot more text to read. `--no-inflate` or the gzip/zlib chip switch that off.
 
 ## Build
 
@@ -173,6 +187,8 @@ StringRipper.exe --file sample.bin --preset email,apikey
 StringRipper.exe --folder .\dump --regex "\bTKT-[0-9]{6}\b" --out tickets.txt
 StringRipper.exe --file setup.bin --preset fileurl        # download URLs
 StringRipper.exe --folder .\dump --scheme https --no-crap  # keep every host
+StringRipper.exe --wait setup*.exe --out caught.txt   # catch it on start, scan until it exits
+StringRipper.exe --pid 4821 --tree                       # the process and everything it started
 StringRipper.exe --help
 ```
 
@@ -184,7 +200,9 @@ StringRipper.exe --file log.txt --user-preset "Support ticket IDs" --format json
 StringRipper.exe --file log.txt --presets-file C:\Tools\regex-user-presets.ini --user-preset "Semantic versions" --format csv --out versions.csv
 ```
 
-Also: `--no-escaped`, `--ignore`, `--include`, `--exclude`, size/date/range filters, `--db`, `--save-session`, `--open-session`, `--compare-sessions`, `--save-job`, `--run-job`, `--list-jobs`, `--favorite`, `--favorites` and `--format sqlite`. Repeat `--user-preset` to stack patterns. Dates are Unix seconds, ranges take decimal or `0x` hex with an exclusive end. Explicit regex/decoder switches beat the preset, whatever the order.
+`--wait` polls every 100 ms and rescans every `--every N` seconds (default 2), `--tree` works with `--pid` and `--wait`. Ctrl+C ends a wait and still writes what it found. Both are Windows-only.
+
+Also: `--no-escaped`, `--no-inflate`, `--ignore`, `--include`, `--exclude`, size/date/range filters, `--db`, `--save-session`, `--open-session`, `--compare-sessions`, `--save-job`, `--run-job`, `--list-jobs`, `--favorite`, `--favorites` and `--format sqlite`. Repeat `--user-preset` to stack patterns. Dates are Unix seconds, ranges take decimal or `0x` hex with an exclusive end. Explicit regex/decoder switches beat the preset, whatever the order.
 
 Without `--presets-file` it reads `data\regex-user-presets.ini` next to the executable (or `regex-user-presets.ini` right next to it), not from the working directory. Exit code 0 hits, 1 no hits, 2 error (bad file, unknown preset name...).
 Both CLIs reject unknown presets, schemes, missing inputs, invalid numbers and `--regex` mixed with `--preset` with exit code 2; numbers are decimal unless prefixed with `0x`.
@@ -202,7 +220,12 @@ The exe asks for nothing at startup, it runs as whoever started it (the manifest
 - `src/session_store.hpp/.cpp` - SQLite persistence adapter
 - `src/scan_driver.hpp` - worker pool for memory + files
 - `src/scan_service.hpp` - shared file-scan use case for GUI and CLI
-- `src/process_scan_win32.hpp` - Windows process-reader adapter
+- `src/process_scan_win32.hpp` - Windows process-reader adapter, catch on start
+- `src/process_info_win32.hpp` - command line, environment, parent, user
+- `src/watch.hpp` - name matching, process tree, catch bookkeeping
+- `src/inflate.hpp` - gzip/zlib inflater
+- `src/token_tools.hpp` - JWT reader
+- `src/domain_tools.hpp`, `src/psl_data.hpp` - registrable domains, punycode; the Public Suffix List (MPL 2.0, publicsuffix.org), `tools/gen_psl.py` refreshes it
 - `src/process_guard_win32.hpp` - which processes Kill refuses or warns about
 - `src/file_read.hpp` - folder crawling
 - `src/main.cpp` - Win32 GUI + CLI
@@ -215,6 +238,6 @@ The exe asks for nothing at startup, it runs as whoever started it (the manifest
 
 ## macOS / Linux
 
-CLI only: files and folders, no process reader. Same flags as the Windows CLI, minus `--pid` and `--name`. `build-macos.sh` makes arm64 (11.0+), x86_64 (10.15+) and a universal binary, and a GitHub Actions workflow does the same on a `v*` tag. Details, incl. building both slices on an Apple Silicon Mac, are in [`docs/MACOS.md`](docs/MACOS.md).
+CLI only: files and folders, no process reader. Same flags as the Windows CLI, minus `--pid`, `--name`, `--wait`, `--every` and `--tree`. `build-macos.sh` makes arm64 (11.0+), x86_64 (10.15+) and a universal binary, and a GitHub Actions workflow does the same on a `v*` tag. Details, incl. building both slices on an Apple Silicon Mac, are in [`docs/MACOS.md`](docs/MACOS.md).
 
 Akustikrausch.

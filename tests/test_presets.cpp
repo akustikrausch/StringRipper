@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../src/regex_presets.hpp"
 #include "../src/scan_core.hpp"
 
@@ -31,6 +32,15 @@ int main() {
         if (!err.empty() || legacy.size() != 1 || !legacy[0].escaped) return 19;
         ur::UserPreset only = a; only.ascii = only.utf16 = only.hex = only.base64 = false; only.escaped = true;
         try { if (!ur::presetOptions(only).escaped) return 20; } catch (const ur::RegexError&) { return 21; }
+    }
+    {
+        ur::UserPreset n = a; n.inflate = false; n.jwt = true;
+        auto back = ur::parseUserPresets(ur::serializeUserPresets({n}), &err);
+        if (!err.empty() || back.size() != 1 || back[0].inflate || !back[0].jwt) return 22;
+        auto o = ur::presetOptions(back[0]);
+        if (o.inflate || std::find(o.presets.begin(), o.presets.end(), "jwt") == o.presets.end()) return 23;
+        auto legacy = ur::parseUserPresets("[Regex User Preset: Old]\nRegex=x+\n", &err);
+        if (!err.empty() || legacy.size() != 1 || !legacy[0].inflate || legacy[0].jwt) return 24;
     }
     auto report = ur::testPresetExamples(b);
     if (report.failed || report.passed != 4) return 16;

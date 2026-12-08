@@ -17,9 +17,10 @@ struct CliArgs {
     std::vector<std::filesystem::path> inputs;
     std::filesystem::path outFile, dbFile = "stringripper-sessions.sqlite";
     FileSelection selection;
-    std::string format = "txt", name, sessionName, jobName, runJob, favorite;
+    std::string format = "txt", name, sessionName, jobName, runJob, favorite, wait;
     std::vector<std::string> ignore;
-    uint32_t pid = 0;
+    uint32_t pid = 0, every = 2;
+    bool tree = false;
     int64_t openSession = 0, compareA = 0, compareB = 0;
     bool help = false, listJobs = false, listFavorites = false;
 };
@@ -88,6 +89,21 @@ inline CliArgs parseCliArgs(const std::vector<std::string>& args, PresetCli pres
             if (!windows) throw std::invalid_argument("--name is Windows-only");
             cli.name = next();
         }
+        else if (a == "--wait") {
+            if (!windows) throw std::invalid_argument("--wait is Windows-only");
+            cli.wait = next();
+        }
+        else if (a == "--every") {
+            if (!windows) throw std::invalid_argument("--every is Windows-only");
+            const auto text = next();
+            const auto value = cliNumber(text);
+            if (!value || value > 3600) throw std::invalid_argument("invalid interval: " + text);
+            cli.every = uint32_t(value);
+        }
+        else if (a == "--tree") {
+            if (!windows) throw std::invalid_argument("--tree is Windows-only");
+            cli.tree = true;
+        }
         else if (a == "--regex") {
             custom = true; cli.options.mode = Mode::Regex; cli.options.customRegex = next();
             cli.options.customLabel = "Custom"; cli.options.presets.clear(); cli.options.extraPatterns.clear();
@@ -111,6 +127,7 @@ inline CliArgs parseCliArgs(const std::vector<std::string>& args, PresetCli pres
         else if (a == "--no-base64") cli.options.base64 = false;
         else if (a == "--no-hex") cli.options.hex = false;
         else if (a == "--no-escaped") cli.options.escaped = false;
+        else if (a == "--no-inflate") cli.options.inflate = false;
         else if (a == "--ignore") cli.ignore.push_back(next());
         else if (a == "--out") cli.outFile = path(next());
         else if (a == "--format") cli.format = next();
@@ -137,6 +154,9 @@ inline CliArgs parseCliArgs(const std::vector<std::string>& args, PresetCli pres
         else cli.inputs.push_back(path(a));
     }
     if (custom && builtin) throw std::invalid_argument("--regex cannot be combined with --preset");
+    if (!cli.wait.empty() && (cli.pid || !cli.name.empty() || !cli.inputs.empty()))
+        throw std::invalid_argument("--wait cannot be combined with --pid, --name, --file or --folder");
+    if (cli.tree && !cli.pid && cli.wait.empty()) throw std::invalid_argument("--tree needs --pid or --wait");
     for (const auto& id : cli.options.presets) {
         const auto& builtins = builtinPresets();
         if (std::none_of(builtins.begin(), builtins.end(), [&](const Preset& p) { return p.id == id; }))

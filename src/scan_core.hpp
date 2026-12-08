@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -12,9 +13,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include "inflate.hpp"
+
 namespace ur {
 
-enum class Enc { Ascii, Utf16, Base64, Hex, Escaped };
+enum class Enc { Ascii, Utf16, Base64, Hex, Escaped, Inflated };
 
 inline const char* encName(Enc e) {
     switch (e) {
@@ -23,6 +26,7 @@ inline const char* encName(Enc e) {
         case Enc::Base64:  return "Base64";
         case Enc::Hex:     return "Hex";
         case Enc::Escaped: return "Escaped";
+        case Enc::Inflated: return "Inflated";
     }
     return "?";
 }
@@ -35,6 +39,7 @@ struct Options {
     bool base64 = true;
     bool hex    = true;
     bool escaped = true;                /* %XX, \/, \xXX, \uXXXX inside text runs */
+    bool inflate = true;                /* gzip/zlib streams in raw bytes and Base64 */
     std::size_t minRun = 4;
     std::size_t maxCandidate = 8192;
     Mode mode = Mode::Urls;
@@ -92,6 +97,7 @@ inline const std::vector<Preset>& builtinPresets() {
         {"ipv6",     "IPv6 address",  R"(\b(?:[A-Fa-f0-9]{1,4}:){2,7}[A-Fa-f0-9]{1,4}\b)"},
         {"guid",     "GUID",          R"(\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)"},
         {"apikey",   "API key",       R"(\b(?:AKIA[0-9A-Z]{16}|gh[opusr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|sk_(?:live|test)_[A-Za-z0-9]{16,})\b)"},
+        {"jwt",      "JWT",           R"(\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*)"},
         {"filepath", "File path",     R"((?:\b[A-Za-z]:\\|\\\\)[^\r\n"<>|?*\x00]{2,})"},
         {"fileurl",  "Download URL",  R"((?:[A-Za-z0-9._~:/?#@!$&'()*+,;=%\-]|[\xC3-\xC9][\x80-\xBF]){2,}\.(?:exe|msi|zip|7z|rar|gz|tgz|tar|bz2|xz|dmg|pkg|app|iso|deb|rpm|apk|cab|jar|whl|nupkg|vsix|appimage|bin|run)\b)"},
     };
@@ -516,7 +522,7 @@ inline bool schemeKnown(const std::string& s) {
 }
 
 inline bool isHostChar(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || (c & 0x80);
 }
 
 /* host.tld with a real TLD, a dotted IPv4, or localhost. everything else is a
@@ -549,8 +555,25 @@ inline bool plausibleHost(const std::string& h) {
     }
     const std::string& tld = labels.back();
     if (tld.size() < 2) return false;
-    for (char c : tld) if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    for (char c : tld) if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c & 0x80))) return false;
     return true;
+}
+
+/* an ASCII TLD with non-ASCII letters glued on is prose after the URL
+   ("https://example.jpをご覧", "example.deÄnderungen"): cut the URL there */
+inline std::size_t gluedTldCut(const std::string& url) {
+    std::size_t h = url.find("://");
+    if (h == std::string::npos) return url.size();
+    h += 3;
+    std::size_t e = url.find_first_of("/?#", h);
+    if (e == std::string::npos) e = url.size();
+    std::size_t at = url.rfind('@', e);
+    if (at != std::string::npos && at >= h) h = at + 1;
+    std::size_t dot = url.rfind('.', e);
+    if (dot == std::string::npos || dot < h) return url.size();
+    std::size_t i = dot + 1;
+    while (i < e && ((url[i] >= 'a' && url[i] <= 'z') || (url[i] >= 'A' && url[i] <= 'Z'))) ++i;
+    return i > dot + 1 && i < e && (url[i] & 0x80) ? i : url.size();
 }
 
 inline bool endsWith(const std::string& s, const std::string& suf) {
@@ -652,8 +675,9 @@ public:
                         compile(p.pattern, "preset " + id);
                         names_.push_back(p.label);
                         captures_.emplace_back();
+                        jwt_.resize(matchers_.size()); jwt_.back() = id == "jwt";
                         hints_.push_back(id == "email" ? '@' : id == "ipv4" || id == "fileurl" ? '.' :
-                                         id == "ipv6" ? ':' : id == "guid" ? '-' :
+                                         id == "ipv6" ? ':' : id == "guid" ? '-' : id == "jwt" ? '.' :
                                          id == "filepath" ? '\\' : '\0');
                     }
             if (!opt_.customRegex.empty()) {
@@ -748,9 +772,11 @@ public:
                     std::vector<std::string> dec;
                     std::vector<std::pair<std::size_t, std::size_t>> spans;
                     detail::decodeRuns(sp, 16, false, detail::isBase64Char, detail::decodeBase64, dec, &spans);
-                    for (std::size_t i = 0; i < dec.size(); ++i)
+                    for (std::size_t i = 0; i < dec.size(); ++i) {
                         scanDecoded(dec[i], Enc::Base64, source, sink,
                                     rv.cutHead && spans[i].first == 0, rv.cutTail && spans[i].second == sp.size());
+                        if (opt_.inflate) inflateAll(reinterpret_cast<const uint8_t*>(dec[i].data()), dec[i].size(), source, sink);
+                    }
                 }
                 if (opt_.hex) {
                     std::vector<std::string> dec;
@@ -766,9 +792,30 @@ public:
             for (std::size_t i = 0; i < wide.size(); ++i)
                 decodeAndScan(wide[i], view(wideOffsets[i], wideMaps[i], 2, wide[i].size()));
         }
+        if (opt_.inflate) inflateAll(data, n, source, sink);
     }
 
 private:
+    void inflateAll(const uint8_t* d, std::size_t n, const std::string& source, Sink& sink) const {
+        /* budget per block: many small streams that each unpack to megabytes
+           must not turn one block into hundreds of MiB of text */
+        std::string out;
+        std::size_t budget = std::max<std::size_t>(4u << 20, 8 * n), skip = 0;
+        std::unordered_set<std::size_t> seen;
+        for (std::size_t at : findStreamHeaders(d, n)) {
+            if (at < skip) continue;
+            if (!budget) break;
+            bool complete = false;
+            std::size_t used = 0;
+            out.clear();
+            if (!inflateStream(d + at, n - at, out, std::min<std::size_t>(4u << 20, budget), &complete, &used) || out.empty()) continue;
+            budget -= std::min(budget, out.size());
+            skip = at + used;
+            if (seen.insert(std::hash<std::string>{}(out)).second)
+                scanDecoded(out, Enc::Inflated, source, sink, false, !complete);
+        }
+    }
+
     void scanDecoded(const std::string& d, Enc enc, const std::string& source, Sink& sink,
                      bool cutHead, bool cutTail) const {
         std::vector<std::string> runs;
@@ -778,9 +825,10 @@ private:
             for (std::size_t i = 0; i < runs.size(); ++i) {
                 const auto& m = maps[i];
                 const std::size_t end = offsets[i] + (m.empty() ? runs[i].size() * stride : m.back() + stride);
-                match(runs[i], enc, source, sink,
-                      detail::RunView{0, false, stride, m.empty() ? nullptr : &m, nullptr,
-                                      cutHead && offsets[i] == 0, cutTail && end == d.size()});
+                const detail::RunView v{0, false, stride, m.empty() ? nullptr : &m, nullptr,
+                                        cutHead && offsets[i] == 0, cutTail && end == d.size()};
+                match(runs[i], enc, source, sink, v);
+                if (enc == Enc::Inflated && opt_.escaped) matchEscaped(runs[i], source, sink, v, enc);
             }
             runs.clear(); offsets.clear(); maps.clear();
         };
@@ -794,14 +842,15 @@ private:
 
     /* JSON/JS/percent escaped text: only what the escapes hid is reported, so
        a plain URL with a %20 in its path is not found twice. */
-    void matchEscaped(const std::string& s, const std::string& source, Sink& sink, const detail::RunView& rv) const {
+    void matchEscaped(const std::string& s, const std::string& source, Sink& sink, const detail::RunView& rv,
+                      Enc enc = Enc::Escaped) const {
         if (!detail::hasEscape(s)) return;
         std::string u; std::vector<uint32_t> src; std::vector<uint8_t> kind;
         if (!detail::unescape(s, u, src, kind)) return;
         std::vector<uint32_t> map(src.size());
         for (std::size_t k = 0; k < src.size(); ++k)
             map[k] = rv.map ? (*rv.map)[src[k]] : uint32_t(src[k] * rv.stride);
-        match(u, Enc::Escaped, source, sink,
+        match(u, enc, source, sink,
               detail::RunView{rv.base, rv.known, 1, &map, &kind, rv.cutHead, rv.cutTail});
     }
 
@@ -853,11 +902,12 @@ private:
             std::size_t end = pos + 3;
             for (bool path = false; end < s.size();) {
                 if (detail::isUrlChar(s[end])) { path |= s[end] == '/' || s[end] == '?' || s[end] == '#'; ++end; continue; }
-                const std::size_t len = path ? detail::urlTextChar(s, end) : 0;
+                const std::size_t len = detail::urlTextChar(s, end);
                 if (!len) break;
                 end += len;
             }
             std::string url = detail::trimUrl(s.substr(start, end - start));
+            if (const std::size_t cut = detail::gluedTldCut(url); cut < url.size()) { url.resize(cut); end = start + cut; }
             std::string host = detail::urlHost(url);
             bool emit = !rv.esc;
             if (rv.esc) {
@@ -882,6 +932,7 @@ private:
                     const detail::RunView& rv) const {
         constexpr std::size_t window = 1024, step = 512;
         for (std::size_t i = 0; i < matchers_.size(); ++i) {
+            if (i < jwt_.size() && jwt_[i]) { matchJwt(s, enc, source, sink, rv, names_[i]); continue; }
             bool alignedStart = false;
             for (std::size_t base = 0; base < s.size();) {
                 const std::size_t limit = std::min(s.size(), base + window);
@@ -933,7 +984,31 @@ private:
         }
     }
 
+    /* real access tokens run to 2000 characters, past the regex windows: by hand,
+       eyJ<8+>.eyJ<8+>.<sig> */
+    void matchJwt(const std::string& s, Enc enc, const std::string& source, Sink& sink,
+                  const detail::RunView& rv, const std::string& name) const {
+        auto b64 = [](char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '-'; };
+        auto part = [&](std::size_t p) { std::size_t q = p; while (q < s.size() && b64(s[q])) ++q; return q; };
+        for (std::size_t pos = s.find("eyJ"); pos != std::string::npos; pos = s.find("eyJ", pos + 1)) {
+            if (pos && (std::isalnum((unsigned char)s[pos - 1]) || s[pos - 1] == '_')) continue;
+            std::size_t a = part(pos);
+            if (a - pos < 11 || a >= s.size() || s[a] != '.' || s.compare(a + 1, 3, "eyJ")) continue;
+            std::size_t b = part(a + 1);
+            if (b - a - 1 < 11 || b >= s.size() || s[b] != '.') continue;
+            const std::size_t e = part(b + 1), len = e - pos;
+            bool emit = !rv.esc;
+            for (std::size_t q = pos; !emit && q < e; ++q) emit = (*rv.esc)[q] != 0;
+            if (emit && len <= opt_.maxCandidate && !(rv.cutHead && pos == 0) && !(rv.cutTail && e == s.size()))
+                sink.add(s.substr(pos, len), enc, source, name, rv.at(pos), rv.known,
+                         detail::clipUtf8(s.substr(pos > 32 ? pos - 32 : 0, std::min<std::size_t>(32, pos))),
+                         detail::clipUtf8(s.substr(e, 32)));
+            pos = e ? e - 1 : e;
+        }
+    }
+
     Options opt_;
+    std::vector<bool> jwt_;
     bool urlMode_ = true;
     std::vector<std::regex> matchers_;
     std::vector<std::string> names_;
@@ -942,15 +1017,19 @@ private:
 };
 
 inline std::vector<Group> mergeSinks(std::vector<Sink>& sinks) {
-    std::unordered_set<std::string> seen;
+    /* a hit in the overlap of two blocks comes twice: keep the copy with more context */
+    std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> seen;
     std::unordered_map<std::string, std::size_t> groupIndex;
     std::vector<Group> groups;
     for (auto& sk : sinks) {
         for (auto& f : sk.items) {
-            if (!seen.insert(findingKey(f)).second) continue;
             auto [it, inserted] = groupIndex.try_emplace(f.group, groups.size());
             if (inserted) groups.push_back({f.group, {}});
-            groups[it->second].items.push_back(std::move(f));
+            auto& items = groups[it->second].items;
+            auto [s, fresh] = seen.try_emplace(findingKey(f), it->second, items.size());
+            if (fresh) { items.push_back(std::move(f)); continue; }
+            Finding& k = groups[s->second.first].items[s->second.second];
+            if (f.before.size() + f.after.size() > k.before.size() + k.after.size()) k = std::move(f);
         }
     }
     auto desc = [](const std::string& a, const std::string& b) {

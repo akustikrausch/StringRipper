@@ -27,14 +27,14 @@ struct UserPreset {
     std::string pattern;
     std::string positiveExamples, negativeExamples; // one test case per line
     bool validated = false;
-    bool ascii = true, utf16 = true, hex = false, base64 = false, escaped = true;
+    bool ascii = true, utf16 = true, hex = false, base64 = false, escaped = true, inflate = true;
     bool custom = true, email = false, ipv4 = false, ipv6 = false;
-    bool guid = false, apiKey = false, filepath = false, download = false;
+    bool guid = false, apiKey = false, jwt = false, filepath = false, download = false;
 };
 
 inline Options presetOptions(const UserPreset& p) {
     Options o; o.mode = Mode::Regex;
-    o.ascii = p.ascii; o.utf16 = p.utf16; o.hex = p.hex; o.base64 = p.base64; o.escaped = p.escaped;
+    o.ascii = p.ascii; o.utf16 = p.utf16; o.hex = p.hex; o.base64 = p.base64; o.escaped = p.escaped; o.inflate = p.inflate;
     if (p.custom) o.customRegex = p.pattern;
     o.customLabel = p.name;
     if (p.email) o.presets.push_back("email");
@@ -42,6 +42,7 @@ inline Options presetOptions(const UserPreset& p) {
     if (p.ipv6) o.presets.push_back("ipv6");
     if (p.guid) o.presets.push_back("guid");
     if (p.apiKey) o.presets.push_back("apikey");
+    if (p.jwt) o.presets.push_back("jwt");
     if (p.filepath) o.presets.push_back("filepath");
     if (p.download) o.presets.push_back("fileurl");
     if (p.custom && p.pattern.empty()) throw RegexError("Custom regex is empty");
@@ -52,11 +53,11 @@ inline Options presetOptions(const UserPreset& p) {
 inline Options profileOptions(const std::vector<UserPreset>& presets) {
     if (presets.empty()) throw RegexError("Profile has no presets");
     Options out; out.mode = Mode::Regex;
-    out.ascii = out.utf16 = out.hex = out.base64 = out.escaped = false;
+    out.ascii = out.utf16 = out.hex = out.base64 = out.escaped = out.inflate = false;
     for (const auto& p : presets) {
         auto item = presetOptions(p);
         out.ascii |= item.ascii; out.utf16 |= item.utf16;
-        out.hex |= item.hex; out.base64 |= item.base64; out.escaped |= item.escaped;
+        out.hex |= item.hex; out.base64 |= item.base64; out.escaped |= item.escaped; out.inflate |= item.inflate;
         for (const auto& builtin : item.presets)
             if (std::find(out.presets.begin(), out.presets.end(), builtin) == out.presets.end())
                 out.presets.push_back(builtin);
@@ -192,12 +193,14 @@ inline std::vector<UserPreset> parseUserPresets(const std::string& text, std::st
         else if (k == "HEX") p->hex = presetBool(v);
         else if (k == "BASE64") p->base64 = presetBool(v);
         else if (k == "ESCAPED") p->escaped = presetBool(v);
+        else if (k == "INFLATE") p->inflate = presetBool(v);
         else if (k == "Custom") p->custom = presetBool(v);
         else if (k == "Email") p->email = presetBool(v);
         else if (k == "IPv4") p->ipv4 = presetBool(v);
         else if (k == "IPv6") p->ipv6 = presetBool(v);
         else if (k == "GUID") p->guid = presetBool(v);
         else if (k == "APIKey") p->apiKey = presetBool(v);
+        else if (k == "JWT") p->jwt = presetBool(v);
         else if (k == "Filepath") p->filepath = presetBool(v);
         else if (k == "Download") p->download = presetBool(v);
         else return fail("unknown key: " + k);
@@ -217,10 +220,10 @@ inline std::string serializeUserPresets(const std::vector<UserPreset>& presets) 
         out += "Validated=" + std::to_string(p.validated) + "\n\n";
         out += "ASCII=" + std::to_string(p.ascii) + "\nUTF-16=" + std::to_string(p.utf16);
         out += "\nHEX=" + std::to_string(p.hex) + "\nBASE64=" + std::to_string(p.base64);
-        out += "\nESCAPED=" + std::to_string(p.escaped) + "\n\n";
+        out += "\nESCAPED=" + std::to_string(p.escaped) + "\nINFLATE=" + std::to_string(p.inflate) + "\n\n";
         out += "Custom=" + std::to_string(p.custom) + "\nEmail=" + std::to_string(p.email);
         out += "\nIPv4=" + std::to_string(p.ipv4) + "\nIPv6=" + std::to_string(p.ipv6);
-        out += "\nGUID=" + std::to_string(p.guid) + "\nAPIKey=" + std::to_string(p.apiKey);
+        out += "\nGUID=" + std::to_string(p.guid) + "\nAPIKey=" + std::to_string(p.apiKey) + "\nJWT=" + std::to_string(p.jwt);
         out += "\nFilepath=" + std::to_string(p.filepath) + "\nDownload=" + std::to_string(p.download) + "\n\n";
     }
     return out;

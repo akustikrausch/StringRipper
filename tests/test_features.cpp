@@ -106,6 +106,16 @@ int main(int argc, char** argv) {
         CHECK(ur::exportResults({g}, "csv").find("occurrences") == std::string::npos);        // exports keep every hit, format unchanged
         CHECK(ur::plainList(folded) == "host.tld  (2)\r\n\r\nhttps://host.tld/a\r\nhttps://host.tld/b\r\n");   // editor/txt: once, no offset
     }
+    {
+        auto hit = [](const char* host, const char* v) { return ur::Group{host, {ur::Finding{v, ur::Enc::Ascii, "app heap", host}}}; };
+        auto sites = ur::groupBySite({hit("cdn1.example.com", "https://cdn1.example.com/a"), hit("api.example.com", "https://api.example.com/b"),
+                                      hit("a.b.example.co.uk", "https://a.b.example.co.uk/"), hit("alice.github.io", "https://alice.github.io/"),
+                                      hit("bob.github.io", "https://bob.github.io/"), hit("10.0.0.1", "http://10.0.0.1/x")});
+        CHECK(sites.size() == 5);
+        CHECK(sites[0].name == "example.com" && sites[0].items.size() == 2 && sites[1].name == "example.co.uk");   // Z to A
+        CHECK(sites[0].items[0].group == "example.com");
+        CHECK(sites.back().name == "10.0.0.1");
+    }
     auto stats = ur::summarizeResults({a, b});
     CHECK(stats.findings == 3 && stats.byGroup.at("Tickets") == 3);
     CHECK(stats.bySource.at("before") == 1 && stats.byEncoding.at("ASCII") == 2);

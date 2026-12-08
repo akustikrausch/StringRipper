@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scan_core.hpp"
+#include "domain_tools.hpp"
 #include <cctype>
 #include <cstdio>
 #include <unordered_map>
@@ -113,6 +114,16 @@ inline std::string exportResults(const std::vector<Group>& groups, const std::st
 
 /* each value once per group, counted; the hit first by source and offset stands
    for the rest (sorting by value alone leaves the order of equal values open) */
+/* URL host groups under their registrable domain; order and hits as before */
+inline std::vector<Group> groupBySite(const std::vector<Group>& groups) {
+    std::vector<Sink> sk(1);
+    for (const auto& g : groups) {
+        const std::string site = g.name.empty() || g.name[0] == '(' ? g.name : registrableDomain(g.name);
+        for (auto f : g.items) { f.group = site; sk[0].items.push_back(std::move(f)); }
+    }
+    return mergeSinks(sk);
+}
+
 inline std::vector<Group> foldDuplicates(const std::vector<Group>& groups) {
     std::vector<Group> out;
     out.reserve(groups.size());
@@ -200,7 +211,7 @@ inline std::string comparisonContext(const std::string& source, const Options& o
     add(source); add(o.customRegex); add(o.customLabel);
     for (const auto& [label, pattern] : o.extraPatterns) { add(label); add(pattern); }
     add(std::to_string(static_cast<int>(o.mode)));
-    for (bool b : {o.ascii, o.utf16, o.base64, o.hex, o.escaped, o.customWholeWord, o.caseInsensitive, o.dropCrap})
+    for (bool b : {o.ascii, o.utf16, o.base64, o.hex, o.escaped, o.inflate, o.customWholeWord, o.caseInsensitive, o.dropCrap})
         add(b ? "1" : "0");
     add(std::to_string(o.minRun)); add(std::to_string(o.maxCandidate));
     add(std::to_string(o.presets.size()));
