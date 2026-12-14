@@ -17,10 +17,13 @@ mkdir -p "$OUT"
 FLAGS="-std=c++20 -O2 -Isrc -DNDEBUG -Wall"
 
 echo "arm64  (min macOS 11.0)"
-clang++ $FLAGS -arch arm64  -mmacosx-version-min=11.0  $SRC -lsqlite3 -o "$OUT/stringripper-arm64"
+clang -O2 -DNDEBUG -arch arm64 -mmacosx-version-min=11.0 -c third_party/pcre2/pcre2_all.c -o "$OUT/pcre2-arm64.o"
+clang++ $FLAGS -arch arm64  -mmacosx-version-min=11.0  $SRC "$OUT/pcre2-arm64.o" -lsqlite3 -o "$OUT/stringripper-arm64"
 
 echo "x86_64 (min macOS 10.15)"
-clang++ $FLAGS -arch x86_64 -mmacosx-version-min=10.15 $SRC -lsqlite3 -o "$OUT/stringripper-x86_64"
+clang -O2 -DNDEBUG -arch x86_64 -mmacosx-version-min=10.15 -c third_party/pcre2/pcre2_all.c -o "$OUT/pcre2-x86_64.o"
+clang++ $FLAGS -arch x86_64 -mmacosx-version-min=10.15 $SRC "$OUT/pcre2-x86_64.o" -lsqlite3 -o "$OUT/stringripper-x86_64"
+rm -f "$OUT"/pcre2-*.o
 
 echo "universal (lipo)"
 lipo -create -output "$OUT/stringripper" "$OUT/stringripper-arm64" "$OUT/stringripper-x86_64"

@@ -221,7 +221,7 @@ inline std::string comparisonContext(const std::string& source, const Options& o
     return key;
 }
 
-/* Download URL hits that are only a path ("/plugins/AmpliTube5/x.zip") get the
+/* Download URL hits that are only a path ("/plugins/Synth5/x.zip") get the
    scheme and host of a full URL from the same source (process or file, region
    ignored) that shares the longest leading directory with them. No shared
    directory, or two hosts tied: the hit stays as found. "g1.host.com/x.zip"
@@ -353,6 +353,28 @@ struct IgnoreRules {
         return false;
     }
 };
+
+/* a link a browser may be handed: http, https or ftp, nothing that could end the argument */
+inline bool openableUrl(const std::string& v) {
+    std::string s = v.substr(0, v.find("://"));
+    for (char& c : s) c = char(std::tolower((unsigned char)c));
+    if (v.find("://") == std::string::npos || (s != "http" && s != "https" && s != "ftp") || v.size() > 8192) return false;
+    for (unsigned char c : v) if (c <= 0x20 || c == 0x7F || c == '"') return false;
+    return true;
+}
+
+/* one argument the way CommandLineToArgvW reads it back */
+inline std::string quoteArg(const std::string& a) {
+    std::string out = "\"";
+    std::size_t slashes = 0;
+    for (char c : a) {
+        if (c == '\\') { ++slashes; out += c; continue; }
+        if (c == '"') out.append(slashes + 1, '\\');
+        slashes = 0; out += c;
+    }
+    out.append(slashes, '\\');
+    return out + '"';
+}
 
 inline std::vector<Group> filterIgnored(const std::vector<Group>& groups, const IgnoreRules& rules,
                                         std::size_t* hidden = nullptr) {

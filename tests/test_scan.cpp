@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <random>
 #include <optional>
 #include <cstdio>
 #include <string>
@@ -255,12 +256,12 @@ int main() {
     // Download-URL preset matches a bare path ending in an installer extension
     {
         std::vector<uint8_t> b;
-        appendAscii(b, "path /plugins/AmpliTube5/AmpliTube_5_10_9.zip end");
+        appendAscii(b, "path /plugins/Synth5/Synth_5_10_9.zip end");
         ur::Options o; o.mode = ur::Mode::Regex; o.presets = {"fileurl"};
         ur::Detector det(o); ur::Sink s; det.scan(b.data(), b.size(), "t", s);
         std::vector<ur::Sink> v; v.push_back(std::move(s));
         auto g = ur::mergeSinks(v);
-        CHECK(hasValue(g, "/plugins/AmpliTube5/AmpliTube_5_10_9.zip"),
+        CHECK(hasValue(g, "/plugins/Synth5/Synth_5_10_9.zip"),
               "fileurl preset matches partial path");
     }
 
@@ -320,14 +321,65 @@ int main() {
         longMatch.scan(reinterpret_cast<const uint8_t*>(data.data()), data.size(), "long", longSink);
         CHECK(longSink.items.empty(), "600-character match does not become a 512-character piece");
     }
-#ifdef __GLIBCXX__
+    /* the text map only skips: with it the extractors return what they return without it */
     {
-        bool rejected = false;
-        try { ur::Options o; o.mode = ur::Mode::Regex; o.customRegex = R"((a)\1)"; ur::Detector det(o); }
-        catch (const ur::RegexError&) { rejected = true; }
-        CHECK(rejected, "unsafe backreference rejected before scanning");
+        using namespace ur::detail;
+        std::mt19937_64 r(7);
+        const char* words[] = {"J\xFCrgen", "stra\xDF" "e", "M\xC3\xBCnchen", "https://a.b/c", "ab", "abc", "abcd", "x",
+                               "\xE4\xF6", "caf\xE9s", "na\xEFve text here", "A", "Zz9_", "\xC8\xC9]rM"};
+        long long differ = 0, runs = 0;
+        for (int it = 0; it < 6000; ++it) {
+            const std::size_t n = 1 + r() % 700;
+            std::vector<uint8_t> d(n);
+            const int kind = int(r() % 4);
+            for (auto& c : d) c = kind == 0 ? uint8_t(r()) : kind == 1 ? uint8_t(r() % 3 ? 0 : r()) :
+                                  kind == 2 ? uint8_t(0x20 + r() % 0x70) : uint8_t(r() % 5 ? 'a' + r() % 26 : r());
+            for (int pl = int(r() % 12); pl > 0; --pl) {
+                std::string w; for (int q = 1 + int(r() % 4); q > 0; --q) w += words[r() % 14];
+                std::size_t at = r() % n; const int enc = int(r() % 3);
+                for (unsigned char ch : w) {
+                    if (enc == 0) { if (at < n) d[at++] = ch; }
+                    else if (at + 1 < n) { d[at++] = enc == 1 ? ch : 0; d[at++] = enc == 1 ? 0 : ch; }
+                }
+            }
+            TextMap tm(d.data(), n);
+            std::vector<std::string> a, b; std::vector<std::size_t> ao, bo; std::vector<std::vector<uint32_t>> am, bm;
+            extractAscii(d.data(), n, 4, a, &ao, &am); extractAscii(d.data(), n, 4, b, &bo, &bm, &tm);
+            differ += a != b || ao != bo || am != bm; runs += (long long)a.size();
+            for (std::size_t ph = 0; ph < 2 && ph < n; ++ph) for (bool le : {true, false}) {
+                a.clear(); b.clear(); ao.clear(); bo.clear(); am.clear(); bm.clear();
+                extractUtf16(d.data() + ph, n - ph, le, 4, a, &ao, &am);
+                extractUtf16(d.data() + ph, n - ph, le, 4, b, &bo, &bm, &tm, ph);
+                differ += a != b || ao != bo || am != bm; runs += (long long)a.size();
+            }
+        }
+        std::printf("  text map: %lld runs compared\n", runs);
+        CHECK(differ == 0 && runs > 20000, "text map changes no run, offset or map (ASCII, UTF-16 LE/BE, both phases)");
     }
-#endif
+    {
+        auto hits = [](const std::string& pattern, const std::string& text) {
+            ur::Options o; o.mode = ur::Mode::Regex; o.customRegex = pattern; o.base64 = o.hex = false;
+            ur::Detector det(o); ur::Sink sink;
+            det.scan(reinterpret_cast<const uint8_t*>(text.data()), text.size(), "rx", sink);
+            std::vector<std::string> v; for (auto& f : sink.items) v.push_back(f.value);
+            return v;
+        };
+        CHECK(hits(R"((ab)\1)", "xx abab yy") == std::vector<std::string>{"abab"}, "backreference matches on every platform");
+        CHECK(hits(R"((?<=key=)\w+)", "say key=value now") == std::vector<std::string>{"value"}, "lookbehind matches");
+        CHECK(hits(R"((?<!x)id\d+)", "xid1 yid2") == std::vector<std::string>{"id2"}, "negative lookbehind matches");
+        CHECK(hits(R"(a[^]c)", "a-c abc") == (std::vector<std::string>{"a-c", "abc"}), "[^] is any character, as in ECMAScript");
+        CHECK(hits(R"(\u0041b)", "xx Ab yy") == std::vector<std::string>{"Ab"}, "\\uXXXX is a code unit");
+        std::string bad(1 << 20, 'a');
+        for (std::size_t i = 4096; i < bad.size(); i += 4096) bad[i] = ' ';
+        auto timed = [&](const std::string& pattern) {
+            const auto t0 = std::chrono::steady_clock::now();
+            hits(pattern, bad);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        const double plain = timed("a+c"), nasty = std::max(timed("(a+)+b"), timed("(a|aa)+[^a ]"));
+        std::printf("  1 MiB of a: a+c %.0f ms, worst nested pattern %.0f ms\n", plain, nasty);
+        CHECK(nasty < 2000, "catastrophic backtracking is cut off per window");
+    }
 
     {
         ur::Options o; o.mode = ur::Mode::Regex;
@@ -348,15 +400,6 @@ int main() {
 
     // Regression: lookbehind was reported as a malformed named group
     {
-        auto rejectsAsLookbehind = [](const std::string& pattern) {
-            try { ur::Options o; o.mode = ur::Mode::Regex; o.customRegex = pattern; ur::Detector d(o); return false; }
-            catch (const ur::RegexError& e) {
-                std::string w = e.what();
-                return w.find("named group") == std::string::npos;
-            }
-        };
-        CHECK(rejectsAsLookbehind("(?<=foo)bar"), "lookbehind rejected on its own terms, not as a bad named group");
-        CHECK(rejectsAsLookbehind("(?<!foo)bar"), "negative lookbehind rejected on its own terms, not as a bad named group");
         ur::Options o; o.mode = ur::Mode::Regex; o.customRegex = "(?<id>[0-9]+)";
         bool ok = true;
         try { ur::Detector d(o); } catch (const ur::RegexError&) { ok = false; }

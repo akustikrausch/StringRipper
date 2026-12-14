@@ -133,10 +133,10 @@ if(output MATCHES "cdn.example.com" OR NOT output MATCHES "keep.example.org")
   message(FATAL_ERROR "--ignore example.com must hide cdn.example.com but keep keep.example.org: ${output}")
 endif()
 
-file(WRITE "${WORK}/download-input.txt" "x https://g1.ikmultimedia.com/plugins/AmpliTube5/AmpliTube_5_10_8.zip y\n\"/plugins/AmpliTube5/AmpliTube_5_10_9.zip\"\n")
+file(WRITE "${WORK}/download-input.txt" "x https://dl.rippertest.net/plugins/Synth5/Synth_5_10_8.zip y\n\"/plugins/Synth5/Synth_5_10_9.zip\"\n")
 execute_process(COMMAND "${CLI}" --file "${WORK}/download-input.txt" --preset fileurl
   RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err)
-if(NOT rc EQUAL 0 OR NOT output MATCHES "https://g1.ikmultimedia.com/plugins/AmpliTube5/AmpliTube_5_10_9.zip")
+if(NOT rc EQUAL 0 OR NOT output MATCHES "https://dl.rippertest.net/plugins/Synth5/Synth_5_10_9.zip")
   message(FATAL_ERROR "Partial download path did not get its host: ${rc} ${err} ${output}")
 endif()
 file(WRITE "${WORK}/accent-input.txt" "x https://cdn.example.com/files/1.0.0/ufs/Base.rar y\n\"/files/1.0.0/ufs/Pulsación.rar\"\nz https://cdn.example.com/files/1.0.0/ufs/Pulsación.rar\n")
@@ -152,3 +152,15 @@ execute_process(COMMAND "${CLI}" --file "${WORK}/accent-input.txt"
 if(NOT rc EQUAL 0 OR NOT output MATCHES "https://cdn.example.com/files/1.0.0/ufs/Pulsación.rar")
   message(FATAL_ERROR "Accented URL cut in URL mode: ${rc} ${err} ${output}")
 endif()
+execute_process(COMMAND "${CLI}" --threads 1 --file "${WORK}/accent-input.txt"
+  RESULT_VARIABLE rc OUTPUT_VARIABLE one ERROR_VARIABLE err)
+if(NOT rc EQUAL 0 OR NOT one STREQUAL output)
+  message(FATAL_ERROR "--threads 1 must give the same output: ${rc} ${err} ${one}")
+endif()
+foreach(bad 0 65 x)
+  execute_process(COMMAND "${CLI}" --threads ${bad} --file "${WORK}/accent-input.txt"
+    RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+  if(NOT rc EQUAL 2)
+    message(FATAL_ERROR "--threads ${bad} must be refused, got ${rc}")
+  endif()
+endforeach()

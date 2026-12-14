@@ -3,17 +3,27 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <regex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "inflate.hpp"
+#if (defined(__SSE2__) || defined(_M_X64)) && !defined(SR_NO_SSE2)
+#include <emmintrin.h>
+#define SR_SSE2 1
+#elif defined(__aarch64__) && !defined(SR_NO_NEON)
+#include <arm_neon.h>
+#define SR_NEON 1
+#endif
+#define PCRE2_CODE_UNIT_WIDTH 8
+#define PCRE2_STATIC 1
+#include "../third_party/pcre2/src/pcre2.h"
 
 namespace ur {
 
@@ -266,6 +276,95 @@ inline std::size_t wideCharAt(const uint8_t* d, std::size_t n, std::size_t k, ui
     return 0;
 }
 
+/* one bit per byte of a block. a: four printable bytes in a row start here.
+   le/be: a UTF-16 run of that byte order can start here, which is from 8
+   units before to 12 units after four printable units in a row (a Latin
+   letter may lean on such a stretch two units away, on either side). The
+   extractors look nowhere else. */
+struct TextMap {
+    static constexpr std::size_t npos = ~std::size_t(0);
+    std::vector<uint64_t> p, a, le, be, z;
+    static void classify(const uint8_t* d, uint64_t& print, uint64_t& zero) {
+#ifdef SR_SSE2
+        const __m128i lo = _mm_set1_epi8(0x1F), hi = _mm_set1_epi8(0x7F), z = _mm_setzero_si128();
+        print = zero = 0;
+        for (int q = 0; q < 4; ++q) {
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d + 16 * q));
+            print |= uint64_t(uint16_t(_mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi8(x, lo), _mm_cmpgt_epi8(hi, x))))) << (16 * q);
+            zero  |= uint64_t(uint16_t(_mm_movemask_epi8(_mm_cmpeq_epi8(x, z)))) << (16 * q);
+        }
+#elif defined(SR_NEON)
+        static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t lo = vdupq_n_u8(0x1F), hi = vdupq_n_u8(0x7F), w = vld1q_u8(bit);
+        auto mask = [&](uint8x16_t v) {
+            const uint8x16_t m = vandq_u8(v, w);
+            return uint64_t(vaddv_u8(vget_low_u8(m))) | uint64_t(vaddv_u8(vget_high_u8(m))) << 8;
+        };
+        print = zero = 0;
+        for (int q = 0; q < 4; ++q) {
+            const uint8x16_t x = vld1q_u8(d + 16 * q);
+            print |= mask(vandq_u8(vcgtq_u8(x, lo), vcltq_u8(x, hi))) << (16 * q);
+            zero  |= mask(vceqzq_u8(x)) << (16 * q);
+        }
+#else
+        constexpr uint64_t L = 0x0101010101010101ull, H = L << 7, pack = 0x0102040810204080ull;
+        print = zero = 0;
+        for (int q = 0; q < 8; ++q) {
+            uint64_t w = 0;
+            for (int b = 0; b < 8; ++b) w |= uint64_t(d[8 * q + b]) << (8 * b);
+            const uint64_t ge20 = ((w | H) - 0x20 * L) & H, ge7f = ((w | H) - 0x7F * L) & H;
+            const uint64_t pr = ge20 & ~ge7f & ~w & H, ze = ~(((w & ~H) + ~H) | w | ~H);
+            print |= (((pr >> 7) * pack) >> 56) << (8 * q);
+            zero  |= (((ze >> 7) * pack) >> 56) << (8 * q);
+        }
+#endif
+    }
+    TextMap() = default;
+    TextMap(const uint8_t* d, std::size_t n) { build(d, n); }
+    void build(const uint8_t* d, std::size_t n) {
+        const std::size_t words = n / 64 + 3;
+        z.resize(words); p.resize(words); a.resize(words); le.resize(words); be.resize(words);
+        std::size_t w = 0;
+        for (; (w + 1) * 64 <= n; ++w) classify(d + w * 64, p[w], z[w]);
+        if (n % 64) {
+            uint8_t tail[64]; std::fill(tail, tail + 64, uint8_t(1));
+            std::copy(d + w * 64, d + n, tail);
+            classify(tail, p[w], z[w]); ++w;
+        }
+        for (; w < words; ++w) p[w] = z[w] = 0;
+        auto sh = [](uint64_t x, uint64_t next, int k) { return x >> k | next << (64 - k); };
+        /* le/be first hold the four-in-a-row spots, then get widened */
+        uint64_t ul = p[0] & sh(z[0], z[1], 1), ub = z[0] & sh(p[0], p[1], 1);
+        for (w = 0; w + 2 < words; ++w) {
+            const uint64_t ul1 = p[w + 1] & sh(z[w + 1], z[w + 2], 1), ub1 = z[w + 1] & sh(p[w + 1], p[w + 2], 1);
+            a[w]  = p[w] & sh(p[w], p[w + 1], 1) & sh(p[w], p[w + 1], 2) & sh(p[w], p[w + 1], 3);
+            le[w] = ul & sh(ul, ul1, 2) & sh(ul, ul1, 4) & sh(ul, ul1, 6);
+            be[w] = ub & sh(ub, ub1, 2) & sh(ub, ub1, 4) & sh(ub, ub1, 6);
+            ul = ul1; ub = ub1;
+        }
+        a[w] = le[w] = be[w] = a[w + 1] = le[w + 1] = be[w + 1] = 0;
+        auto up = [](uint64_t x) { x |= x << 2; x |= x << 4; x |= x << 8; return x | x << 10; };          /* 0..24 */
+        auto down = [](uint64_t x) { x |= x >> 2; x |= x >> 4; x |= x >> 8; return x | x >> 2; };        /* 0..16 */
+        for (auto* v : {&le, &be}) {
+            uint64_t prev = 0, cur = (*v)[0];
+            for (w = 0; w + 1 < words; ++w) {
+                const uint64_t next = (*v)[w + 1];
+                (*v)[w] = up(cur) | down(cur) | up(prev >> 40) >> 24 | (down((next & 0xFFFF) << 16) & 0xFFFF) << 48;
+                prev = cur; cur = next;
+            }
+        }
+    }
+    /* first bit at or after from, flip: first clear bit, keep: only these bit positions in a word */
+    static std::size_t next(const std::vector<uint64_t>& v, std::size_t from, bool flip = false, uint64_t keep = ~0ull) {
+        for (std::size_t w = from / 64; w < v.size(); ++w) {
+            uint64_t x = (flip ? ~v[w] : v[w]) & keep;
+            if (w == from / 64) x &= ~0ull << (from % 64);
+            if (x) return w * 64 + std::countr_zero(x);
+        }
+        return npos;
+    }
+};
+
 /* 8-bit text: printable ASCII, UTF-8, and ANSI Latin letters (turned into
    UTF-8). Stretches shorter than minRun are skipped as always; a long one
    reaches over non-ASCII characters on both sides and takes in the short
@@ -274,7 +373,8 @@ inline std::size_t wideCharAt(const uint8_t* d, std::size_t n, std::size_t k, ui
    offsets stay exact (other bytes map one to one). */
 inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
                          std::vector<std::string>& out, std::vector<std::size_t>* offsets = nullptr,
-                         std::vector<std::vector<uint32_t>>* maps = nullptr) {
+                         std::vector<std::vector<uint32_t>>* maps = nullptr, const TextMap* tm = nullptr,
+                         bool urlOnly = false) {
     std::size_t i = 0, floor = 0;
     uint32_t cp = 0; bool ansi = false;
     auto endingAt = [&](std::size_t end) -> std::size_t {
@@ -285,10 +385,16 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
         return 0;
     };
     while (i < n) {
-        while (i < n && !isPrintable(d[i])) ++i;
-        if (i >= n) break;
+        if (tm) {
+            i = TextMap::next(tm->a, i);
+            if (i >= n) break;
+        } else {
+            while (i < n && !isPrintable(d[i])) ++i;
+            if (i >= n) break;
+        }
         const std::size_t start = i;
-        while (i < n && isPrintable(d[i])) ++i;
+        if (tm) i = std::min(n, TextMap::next(tm->p, i, true));
+        else while (i < n && isPrintable(d[i])) ++i;
         if (i - start < minRun) continue;
         std::size_t head = start;
         while (std::size_t b = endingAt(head)) {
@@ -296,10 +402,16 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
             while (head > floor && isPrintable(d[head - 1])) --head;
         }
         if (head == start && !(i < n && d[i] >= 0x80 && wideCharAt(d, n, i, cp, ansi))) {
+            floor = i;
+            /* a URL scan gets nothing out of a short run without : % or \ */
+            if (urlOnly && i - start < 16) {
+                std::size_t q = start;
+                while (q < i && d[q] != ':' && d[q] != '%' && d[q] != '\\') ++q;
+                if (q == i) continue;
+            }
             out.emplace_back(reinterpret_cast<const char*>(d + start), i - start);
             if (offsets) offsets->push_back(start);
             if (maps) maps->emplace_back();
-            floor = i;
             continue;
         }
         std::string run; std::vector<uint32_t> map; bool mapped = false;
@@ -337,7 +449,8 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
    per unit, so that run carries a map (source byte offset per output byte). */
 template <bool LE>
 inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, std::vector<std::string>& out,
-                           std::vector<std::size_t>* offsets, std::vector<std::vector<uint32_t>>* maps) {
+                           std::vector<std::size_t>* offsets, std::vector<std::vector<uint32_t>>* maps,
+                           const TextMap* tm = nullptr, std::size_t phase = 0) {
     const std::size_t units = n / 2;
     auto u = [d](std::size_t k) -> uint32_t {
         return LE ? uint32_t(d[2 * k]) | uint32_t(d[2 * k + 1]) << 8 : uint32_t(d[2 * k + 1]) | uint32_t(d[2 * k]) << 8;
@@ -356,8 +469,14 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
         return word && (runBefore(k) || runFrom(k + 1) || (pairL && runBefore(k - 1)) || (pairR && runFrom(k + 2)));
     };
     std::size_t k = 0;
+    const uint64_t lane = phase ? 0xAAAAAAAAAAAAAAAAull : 0x5555555555555555ull;
     while (k < units) {
         for (; k < units; ++k) {
+            if (tm) {
+                const std::size_t j = TextMap::next(LE ? tm->le : tm->be, phase + 2 * k, false, lane);
+                if (j == TextMap::npos) { k = units; break; }
+                if ((k = (j - phase) / 2) >= units) break;
+            }
             const uint32_t x = u(k);
             if (x - 0x20 <= 0x5E || (isLatinLetter(x) && latin(k))) break;
         }
@@ -386,9 +505,10 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
 }
 inline void extractUtf16(const uint8_t* d, std::size_t n, bool le, std::size_t minRun,
                          std::vector<std::string>& out, std::vector<std::size_t>* offsets = nullptr,
-                         std::vector<std::vector<uint32_t>>* maps = nullptr) {
-    if (le) extractUtf16Of<true>(d, n, minRun, out, offsets, maps);
-    else extractUtf16Of<false>(d, n, minRun, out, offsets, maps);
+                         std::vector<std::vector<uint32_t>>* maps = nullptr,
+                         const TextMap* tm = nullptr, std::size_t phase = 0) {
+    if (le) extractUtf16Of<true>(d, n, minRun, out, offsets, maps, tm, phase);
+    else extractUtf16Of<false>(d, n, minRun, out, offsets, maps, tm, phase);
 }
 
 /* context cut at 32 bytes must not split a UTF-8 character */
@@ -615,6 +735,27 @@ struct RunView {
     uint64_t at(std::size_t pos) const { return base + (map ? (*map)[pos] : pos * stride); }
 };
 
+struct Rx {
+    pcre2_code* code = nullptr;
+    Rx() = default;
+    Rx(Rx&& o) noexcept : code(o.code) { o.code = nullptr; }
+    Rx(const Rx&) = delete;
+    ~Rx() { pcre2_code_free(code); }
+};
+
+/* per thread: match data, the backtracking limit, a JIT stack */
+struct RxScratch {
+    pcre2_match_data* md = pcre2_match_data_create(64, nullptr);
+    pcre2_match_context* mc = pcre2_match_context_create(nullptr);
+    pcre2_jit_stack* js = pcre2_jit_stack_create(32 * 1024, 1024 * 1024, nullptr);
+    RxScratch() {
+        pcre2_set_match_limit(mc, 20000); pcre2_set_depth_limit(mc, 5000); pcre2_set_heap_limit(mc, 4096);
+        if (js) pcre2_jit_stack_assign(mc, nullptr, js);
+    }
+    ~RxScratch() { pcre2_jit_stack_free(js); pcre2_match_context_free(mc); pcre2_match_data_free(md); }
+};
+inline RxScratch& rxScratch() { thread_local RxScratch s; return s; }
+
 } // namespace detail
 
 class Detector {
@@ -658,16 +799,26 @@ public:
     explicit Detector(Options opt) : opt_(std::move(opt)) {
         urlMode_ = (opt_.mode == Mode::Urls);
         if (!urlMode_) {
-            auto flags = std::regex::ECMAScript | std::regex::optimize;
-#ifdef __GLIBCXX__
-            flags |= std::regex_constants::__polynomial;
-#endif
-            if (opt_.caseInsensitive) flags |= std::regex::icase;
+            /* PCRE2 reading ECMAScript: \uXXXX, [] and [^], unset backreferences, $ at the very end, . stops at CR and LF */
+            const uint32_t flags = PCRE2_ALT_BSUX | PCRE2_ALLOW_EMPTY_CLASS | PCRE2_MATCH_UNSET_BACKREF |
+                                   PCRE2_DOLLAR_ENDONLY | PCRE2_NEVER_UTF | PCRE2_NEVER_UCP |
+                                   (opt_.caseInsensitive ? PCRE2_CASELESS : 0);
+            pcre2_compile_context* cc = pcre2_compile_context_create(nullptr);
+            pcre2_set_newline(cc, PCRE2_NEWLINE_ANYCRLF);
+            struct Free { pcre2_compile_context* c; ~Free() { pcre2_compile_context_free(c); } } freeCc{cc};
             auto compile = [&](const std::string& pattern, const std::string& label) {
                 if (pattern.size() > 512)
                     throw RegexError(label + ": regex exceeds the 512-byte safety limit");
-                try { matchers_.emplace_back(pattern, flags); }
-                catch (const std::regex_error& e) { throw RegexError(label + ": " + e.what()); }
+                int err = 0; PCRE2_SIZE at = 0;
+                detail::Rx rx;
+                rx.code = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(), flags, &err, &at, cc);
+                if (!rx.code) {
+                    PCRE2_UCHAR msg[160] = {0};
+                    pcre2_get_error_message(err, msg, sizeof(msg));
+                    throw RegexError(label + ": " + reinterpret_cast<const char*>(msg) + " (at " + std::to_string(at) + ")");
+                }
+                pcre2_jit_compile(rx.code, PCRE2_JIT_COMPLETE);
+                matchers_.push_back(std::move(rx));
             };
             for (const auto& id : opt_.presets)
                 for (const auto& p : builtinPresets())
@@ -723,8 +874,11 @@ public:
         std::vector<std::string> ascii;
         std::vector<std::size_t> asciiOffsets;
         std::vector<std::vector<uint32_t>> asciiMaps;
+        thread_local detail::TextMap map;
+        if (opt_.minRun >= 4) map.build(data, n);
+        const detail::TextMap* tm = opt_.minRun >= 4 ? &map : nullptr;
         if (opt_.ascii || opt_.base64 || opt_.hex || opt_.escaped)
-            detail::extractAscii(data, n, opt_.minRun, ascii, &asciiOffsets, &asciiMaps);
+            detail::extractAscii(data, n, opt_.minRun, ascii, &asciiOffsets, &asciiMaps, tm, urlMode_);
         for (std::size_t i = 0; i < ascii.size(); ++i) {
             const detail::RunView v = view(asciiOffsets[i], asciiMaps[i], 1, ascii[i].size());
             if (opt_.ascii) match(ascii[i], Enc::Ascii, source, sink, v);
@@ -740,7 +894,7 @@ public:
                 for (bool le : {true, false}) {
                     const std::size_t first = wideOffsets.size();
                     detail::extractUtf16(data + phase, n - phase, le, opt_.minRun,
-                                         wide, &wideOffsets, &wideMaps);
+                                         wide, &wideOffsets, &wideMaps, tm, phase);
                     for (std::size_t i = first; i < wideOffsets.size(); ++i) wideOffsets[i] += phase;
                     isLe.resize(wideOffsets.size(), le);
                 }
@@ -771,7 +925,7 @@ public:
                 if (opt_.base64) {
                     std::vector<std::string> dec;
                     std::vector<std::pair<std::size_t, std::size_t>> spans;
-                    detail::decodeRuns(sp, 16, false, detail::isBase64Char, detail::decodeBase64, dec, &spans);
+                    detail::decodeRuns(sp, 16, false, [](char c) { return detail::isBase64Char(c); }, detail::decodeBase64, dec, &spans);
                     for (std::size_t i = 0; i < dec.size(); ++i) {
                         scanDecoded(dec[i], Enc::Base64, source, sink,
                                     rv.cutHead && spans[i].first == 0, rv.cutTail && spans[i].second == sp.size());
@@ -781,7 +935,7 @@ public:
                 if (opt_.hex) {
                     std::vector<std::string> dec;
                     std::vector<std::pair<std::size_t, std::size_t>> spans;
-                    detail::decodeRuns(sp, 16, true, detail::isHexChar, detail::decodeHex, dec, &spans);
+                    detail::decodeRuns(sp, 16, true, [](char c) { return detail::isHexChar(c); }, detail::decodeHex, dec, &spans);
                     for (std::size_t i = 0; i < dec.size(); ++i)
                         scanDecoded(dec[i], Enc::Hex, source, sink,
                                     rv.cutHead && spans[i].first == 0, rv.cutTail && spans[i].second == sp.size());
@@ -931,6 +1085,7 @@ private:
     void matchRegex(const std::string& s, Enc enc, const std::string& source, Sink& sink,
                     const detail::RunView& rv) const {
         constexpr std::size_t window = 1024, step = 512;
+        detail::RxScratch& sc = detail::rxScratch();
         for (std::size_t i = 0; i < matchers_.size(); ++i) {
             if (i < jwt_.size() && jwt_[i]) { matchJwt(s, enc, source, sink, rv, names_[i]); continue; }
             bool alignedStart = false;
@@ -942,40 +1097,30 @@ private:
                     alignedStart = false;
                     continue;
                 }
-                auto flags = std::regex_constants::match_default;
-                if (base) flags |= std::regex_constants::match_prev_avail;
-                if (limit < s.size()) flags |= std::regex_constants::match_not_eol |
-                                               std::regex_constants::match_not_eow;
-                std::sregex_iterator it, end;
-                try {
-                    it = std::sregex_iterator(s.begin() + base, s.begin() + limit, matchers_[i], flags);
-                } catch (const std::regex_error&) {
-                    if (limit == s.size()) break;
-                    base += step;
-                    alignedStart = false;
-                    continue;
-                }
                 std::size_t lastEnd = base;
-                for (; it != end; ) {
-                    std::string v = it->str();
-                    auto pos = base + static_cast<std::size_t>(it->position());
-                    bool emit = !rv.esc;
-                    for (std::size_t q = pos; !emit && q < pos + v.size(); ++q) emit = (*rv.esc)[q] != 0;
-                    if (emit && !v.empty() && v.size() <= opt_.maxCandidate &&
-                        !(rv.cutHead && pos == 0) &&
-                        !(rv.cutTail && pos + v.size() == s.size()) && v.size() <= step &&
+                for (std::size_t from = base; from < limit;) {
+                    if (pcre2_match(matchers_[i].code, reinterpret_cast<PCRE2_SPTR>(s.data()), limit, from,
+                                    PCRE2_NOTEMPTY | (limit < s.size() ? PCRE2_NOTEOL : 0), sc.md, sc.mc) < 0) break;
+                    const PCRE2_SIZE* ov = pcre2_get_ovector_pointer(sc.md);
+                    const uint32_t pairs = pcre2_get_ovector_count(sc.md);
+                    const std::size_t pos = ov[0], len = ov[1] > ov[0] ? ov[1] - ov[0] : 0;
+                    from = std::max<std::size_t>(ov[1], from + 1);
+                    bool emit = !rv.esc && len;
+                    for (std::size_t q = pos; rv.esc && !emit && q < pos + len; ++q) emit = (*rv.esc)[q] != 0;
+                    if (emit && len <= opt_.maxCandidate && len <= step &&
+                        !(rv.cutHead && pos == 0) && !(rv.cutTail && pos + len == s.size()) &&
+                        !(limit < s.size() && pos + len == limit) &&
                         (!base || pos != base || alignedStart) &&
                         (limit == s.size() || pos <= base + step)) {
                         std::vector<std::pair<std::string, std::string>> captures;
                         for (const auto& [index, name] : captures_[i])
-                            if (index < it->size() && (*it)[index].matched)
-                                captures.push_back({name, (*it)[index].str()});
-                        sink.add(v, enc, source, names_[i], rv.at(pos), rv.known,
+                            if (index < pairs && ov[2 * index] != PCRE2_UNSET && ov[2 * index + 1] >= ov[2 * index])
+                                captures.push_back({name, s.substr(ov[2 * index], ov[2 * index + 1] - ov[2 * index])});
+                        sink.add(s.substr(pos, len), enc, source, names_[i], rv.at(pos), rv.known,
                                  detail::clipUtf8(s.substr(pos > 32 ? pos - 32 : 0, std::min<std::size_t>(32, pos))),
-                                 detail::clipUtf8(s.substr(pos + v.size(), 32)), std::move(captures));
-                        lastEnd = pos + v.size();
+                                 detail::clipUtf8(s.substr(pos + len, 32)), std::move(captures));
+                        lastEnd = pos + len;
                     }
-                    try { ++it; } catch (const std::regex_error&) { break; }
                 }
                 if (limit == s.size()) break;
                 alignedStart = lastEnd > base;
@@ -1010,7 +1155,7 @@ private:
     Options opt_;
     std::vector<bool> jwt_;
     bool urlMode_ = true;
-    std::vector<std::regex> matchers_;
+    std::vector<detail::Rx> matchers_;
     std::vector<std::string> names_;
     std::vector<std::vector<std::pair<std::size_t, std::string>>> captures_;
     std::vector<char> hints_; // required delimiters in selected built-in patterns

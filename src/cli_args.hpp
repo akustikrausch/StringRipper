@@ -19,7 +19,7 @@ struct CliArgs {
     FileSelection selection;
     std::string format = "txt", name, sessionName, jobName, runJob, favorite, wait;
     std::vector<std::string> ignore;
-    uint32_t pid = 0, every = 2;
+    uint32_t pid = 0, every = 2, threads = 0;
     bool tree = false;
     int64_t openSession = 0, compareA = 0, compareB = 0;
     bool help = false, listJobs = false, listFavorites = false;
@@ -99,6 +99,12 @@ inline CliArgs parseCliArgs(const std::vector<std::string>& args, PresetCli pres
             const auto value = cliNumber(text);
             if (!value || value > 3600) throw std::invalid_argument("invalid interval: " + text);
             cli.every = uint32_t(value);
+        }
+        else if (a == "--threads") {
+            const auto text = next();
+            const auto value = cliNumber(text);
+            if (!value || value > 64) throw std::invalid_argument("invalid thread count: " + text);
+            cli.threads = uint32_t(value);
         }
         else if (a == "--tree") {
             if (!windows) throw std::invalid_argument("--tree is Windows-only");

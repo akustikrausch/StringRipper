@@ -30,6 +30,8 @@
 #include <psapi.h>
 
 #include <algorithm>
+namespace Gdiplus { using std::min; using std::max; }     /* NOMINMAX took the macros it wants */
+#include <gdiplus.h>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -39,6 +41,7 @@
 #include <functional>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -66,6 +69,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "pdh.lib")
@@ -157,6 +161,8 @@ static int runCli(int argc, wchar_t** argv) {
         for (int i = 1; i < argc; ++i) args.push_back(narrow(argv[i]));
         cli = ur::parseCliArgs(args, ur::presetCli(args, ur::executablePresets(argv[0])), true);
     } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
+    ur::poolSetup().threads = cli.threads;
+    ur::poolSetup().enter = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
     auto& o = cli.options;
     auto& inputs = cli.inputs;
     auto& selection = cli.selection;
@@ -180,13 +186,14 @@ static int runCli(int argc, wchar_t** argv) {
             "  StringRipper.exe --folder PATH ...  [options]   scan a folder (recursive)\n"
             "  StringRipper.exe --wait APP*.exe    [options]   catch it when it starts, scan until it exits\n\n"
             "Options:\n"
-            "  --regex PAT      regex mode with a custom ECMAScript pattern\n"
+            "  --regex PAT      regex mode with a custom pattern (ECMAScript syntax, matched by PCRE2)\n"
             "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,jwt,filepath,fileurl\n"
             "  --scheme LIST    URL mode: only these schemes (e.g. http,https)\n"
             "  --icase          case-insensitive matching\n"
             "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped --no-inflate   turn off a decoder\n"
             "  --tree           with --pid or --wait: the process and everything it started\n"
             "  --every N        with --wait: seconds between passes (default 2)\n"
+            "  --threads N      scan workers, 1 to 64 (default: cores minus two, at most 16)\n"
             "  --ignore RULE    hide a host (and its subdomains), a *glob* or =exact value; repeatable\n"
             "  --out FILE       write results to FILE (never uses the clipboard)\n\n"
             "  --format TYPE    txt (default), csv, json or sqlite\n"
@@ -342,10 +349,11 @@ enum : int {
     ID_ENC_ASCII, ID_ENC_UTF16, ID_ENC_B64, ID_ENC_HEX,
     ID_P_EMAIL, ID_P_IPV4, ID_P_IPV6, ID_P_GUID, ID_P_APIKEY, ID_P_PATH,
     ID_CUSTOM, ID_SCAN, ID_CANCEL, ID_RESULTS, ID_COPY, ID_SAVE, ID_EDITOR, ID_ABOUT, ID_FILTER,
-    ID_P_DL, ID_CRAP, ID_CLEAR, ID_PRESETS, ID_NEW_ONLY, ID_PAUSE, ID_PAGE_PREV, ID_PAGE_NEXT,
+    ID_P_DL, ID_CRAP, ID_CLEAR, ID_PRESETS, ID_NEW_ONLY, ID_PAUSE, ID_UNUSED1, ID_UNUSED2,
     ID_WORKSPACE, ID_MONITOR, ID_MONITOR_INTERVAL, ID_SCAN_SETTINGS, ID_DASHBOARD,
     ID_ENC_ESC, ID_ALL_INSTANCES, ID_IGNORE, ID_PRESET_PICK, ID_DUMP, ID_KILL,
-    ID_ENC_INFLATE, ID_P_JWT, ID_TREE, ID_CATCH, ID_INFO, ID_BY_SITE
+    ID_ENC_INFLATE, ID_P_JWT, ID_TREE, ID_CATCH, ID_INFO, ID_BY_SITE,
+    ID_PROCESS, ID_DETAILS, ID_D_CLOSE, ID_D_COPY, ID_D_OPEN, ID_D_INSPECT, ID_D_IGNORE
 };
 constexpr UINT WM_APP_DONE = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE_FOUND = WM_APP + 2;   // background check found a newer version
@@ -354,39 +362,59 @@ constexpr UINT WM_APP_UPDATE_DONE = WM_APP + 4;     // wParam: 1 = ready to rela
 constexpr UINT WM_APP_UPDATE_UPTODATE = WM_APP + 5; // manual check: nothing newer
 constexpr UINT WM_APP_DUMP_DONE = WM_APP + 6;      // wParam: 1 = written, lParam = error code
 constexpr UINT WM_APP_PASS = WM_APP + 7;           // catch on start: lParam = merged groups so far
+constexpr UINT WM_APP_DETAIL = WM_APP + 8;         // the focused row changed, once per burst
 constexpr UINT_PTR TIMER_PROGRESS = 1;
 constexpr UINT_PTR TIMER_PROCS = 2;
 constexpr UINT_PTR TIMER_MONITOR = 3;
 constexpr UINT_PTR TIMER_LOAD = 4;
+constexpr UINT_PTR TIMER_TYPED = 5;
 constexpr ULONG_PTR kDropMagic = 0x52495050;   /* 'RIPP', dropped-path handoff */
 
-/* palette: URL Ripper design canvas tokens */
-const COLORREF kBg = RGB(0x12, 0x12, 0x1A);
+/* palette: design canvas "StringRipper 1.7 UI refinement" */
+const COLORREF kBar = RGB(0x0A, 0x0A, 0x0F);        /* status bar, wells */
+const COLORREF kMain = RGB(0x0E, 0x0E, 0x14);       /* behind the results */
+const COLORREF kBg = RGB(0x12, 0x12, 0x1A);         /* command bar, details, dialogs */
 const COLORREF kBg2 = RGB(0x1A, 0x1A, 0x24);
-const COLORREF kBg3 = RGB(0x22, 0x22, 0x2E);
-const COLORREF kCard = RGB(0x16, 0x1C, 0x28);
+const COLORREF kBg3 = RGB(0x26, 0x26, 0x36);
+const COLORREF kCard = RGB(0x16, 0x16, 0x22);
+const COLORREF kHead = RGB(0x1C, 0x1C, 0x2A);
 const COLORREF kText = RGB(0xE8, 0xE8, 0xF0);
-const COLORREF kText2 = RGB(0x98, 0x98, 0xB0);
-const COLORREF kText3 = RGB(0x78, 0x78, 0xA0);
+const COLORREF kText2 = RGB(0xA6, 0xA6, 0xBE);
+const COLORREF kText3 = RGB(0x8E, 0x8E, 0xA8);
 const COLORREF kAccent = RGB(0x6D, 0x5F, 0xE8);
 const COLORREF kAccentHot = RGB(0x7D, 0x70, 0xF0);
 const COLORREF kAccent2 = RGB(0x94, 0xA3, 0xFF);
-const COLORREF kAccentMuted = RGB(0x22, 0x21, 0x38);
+const COLORREF kAccentMuted = RGB(0x22, 0x20, 0x3F);
+const COLORREF kOnInk = RGB(0xD2, 0xCD, 0xFF);
+const COLORREF kName = RGB(0xB4, 0xC0, 0xFF);
 const COLORREF kBSub = RGB(0x2A, 0x2A, 0x38);
 const COLORREF kBDef = RGB(0x36, 0x36, 0x48);
 const COLORREF kBFoc = RGB(0x4A, 0x4A, 0x62);
+const COLORREF kGood = RGB(0x4A, 0xDE, 0x80);
+const COLORREF kWarn = RGB(0xFF, 0xB3, 0x47);
+const COLORREF kBad = RGB(0xFF, 0x8A, 0x8A);
+const COLORREF kWhite = RGB(0xFF, 0xFF, 0xFF);
+/* how a hit was found: fill and ink of its tag */
+struct Ink { COLORREF fill, ink; };
+Ink encInk(ur::Enc e) {
+    switch (e) {
+    case ur::Enc::Utf16: return {RGB(0x2C, 0x27, 0x48), RGB(0xCF, 0xC6, 0xFF)};
+    case ur::Enc::Base64: case ur::Enc::Hex: return {RGB(0x3A, 0x2E, 0x1C), RGB(0xFF, 0xCF, 0x8A)};
+    case ur::Enc::Escaped: return {RGB(0x1C, 0x2E, 0x44), RGB(0x9C, 0xCB, 0xFF)};
+    case ur::Enc::Inflated: return {RGB(0x1C, 0x3A, 0x2C), RGB(0x9B, 0xE8, 0xB8)};
+    default: return {RGB(0x2A, 0x2A, 0x3A), RGB(0xC9, 0xC9, 0xDC)};
+    }
+}
 
 HWND g_main = nullptr;
-HWND g_secSource, g_search, g_source, g_refresh, g_file, g_settingsButton, g_srcInfo;
-HWND g_secFind, g_modeUrl, g_modeRegex, g_urlHint;
-HWND g_presetLabel, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl, g_customLabel, g_custom, g_presets;
-HWND g_crap;
-HWND g_secDecode, g_ascii, g_utf16, g_b64, g_hex, g_esc;
+HWND g_search, g_source, g_file, g_process, g_settingsButton;
+HWND g_modeUrl, g_modeRegex;
+HWND g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl, g_pJwt, g_custom, g_presets;
+HWND g_crap, g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate;
 HWND g_scan, g_pause, g_cancel, g_monitor, g_monitorInterval, g_status;
-HWND g_secResults, g_filter, g_results, g_copy, g_save, g_editor, g_clear, g_about;
-HWND g_pagePrev, g_pageNext, g_pageLabel, g_workspace, g_dashboard;
-HWND g_newOnly, g_allInst, g_ignoreChip, g_presetPick, g_dump, g_kill;
-HWND g_inflate, g_pJwt, g_tree, g_catch, g_info, g_bySite;
+HWND g_filter, g_results, g_copy, g_save, g_editor, g_clear, g_about, g_workspace, g_dashboard;
+HWND g_newOnly, g_allInst, g_ignoreChip, g_tree, g_catch, g_bySite;
+HWND g_details, g_dClose, g_dCopy, g_dOpen, g_dInspect, g_dIgnore, g_dBody;
 std::thread g_dumpThread;
 std::wstring g_dumpPath;
 ur::ScanComparison g_comparison;
@@ -395,10 +423,20 @@ std::vector<ur::Group> g_previousComplete;
 ur::SessionDelta g_liveDelta;
 std::string g_scanContext;
 bool g_hasComparison = false;
-HFONT g_font = nullptr, g_fontHdr = nullptr, g_fontMono = nullptr;
+HFONT g_font = nullptr, g_fontHdr = nullptr, g_fontMono = nullptr;      /* dialogs */
+HFONT g_fontUi = nullptr, g_fontBold = nullptr, g_fontBig = nullptr, g_fontList = nullptr;  /* main window */
 int g_dpi = 96;
-RECT g_segRect{};
-RECT g_fields[5]{};
+enum : int { F_SOURCE, F_CUSTOM, F_FILTER, F_LIVE, F_COUNT };
+RECT g_segRect{}, g_fields[F_COUNT]{};
+struct Label { std::wstring text; RECT at; };
+std::vector<Label> g_labels;                /* small captions of the chip rows */
+std::vector<RECT> g_seps;
+RECT g_topBar{}, g_statusBar{}, g_panel{}, g_progressRect{}, g_dotRect{}, g_valueRect{};
+enum class View { Start, List, Empty };     /* what fills the middle */
+View g_view = View::Start;
+enum class Outcome { Idle, Done, Stopped, Failed } g_outcome = Outcome::Idle;
+std::wstring g_countText;                   /* "27 of 89" in the filter field */
+ULONGLONG g_swapAt = 0;                     /* when Scan and Pause/Stop last changed places */
 struct Load {
     RECT rect{};
     HWND tip = nullptr;
@@ -461,6 +499,35 @@ std::atomic<std::size_t> g_scanTargetsDenied{0}, g_catchCaught{0}, g_catchPasses
 std::string g_catchName;      /* catch on start: the name waited for while the scan thread runs */
 std::filesystem::path dataFile(const wchar_t* name);
 std::filesystem::path updatePrefsPath() { return dataFile(L"update.ini"); }
+/* data\settings.ini: scan workers (0 = automatic) and the browser of "Open in ..." */
+struct Settings {
+    unsigned workers = 0;
+    std::string browserName, browserPath;
+    bool browserMenu = true;
+    bool details = true;        /* panel right of the list */
+    void load(const std::filesystem::path& p) {
+        std::ifstream f(p); std::string line;
+        while (std::getline(f, line)) {
+            auto eq = line.find('='); if (eq == std::string::npos) continue;
+            const std::string k = ur::UpdatePrefs::trim(line.substr(0, eq)), v = ur::UpdatePrefs::trim(line.substr(eq + 1));
+            if (k == "workers") workers = std::min(64u, (unsigned)std::strtoul(v.c_str(), nullptr, 10));
+            else if (k == "browser_name") browserName = v;
+            else if (k == "browser_path") browserPath = v;
+            else if (k == "browser_menu") browserMenu = v != "0";
+            else if (k == "details") details = v != "0";
+        }
+    }
+    void save(const std::filesystem::path& p) const {
+        std::error_code ec; std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream f(p, std::ios::trunc);
+        f << "workers=" << workers << "\n"
+          << "browser_name=" << ur::settingLine(browserName) << "\n"
+          << "browser_path=" << ur::settingLine(browserPath) << "\n"
+          << "browser_menu=" << (browserMenu ? 1 : 0) << "\n"
+          << "details=" << (details ? 1 : 0) << "\n";
+    }
+} g_settings;
+std::filesystem::path settingsPath() { return dataFile(L"settings.ini"); }
 std::vector<ur::UserPreset> g_userPresets;
 std::filesystem::path g_presetPath;
 std::string g_activePreset;
@@ -477,6 +544,17 @@ void setSourcePaths(std::vector<std::filesystem::path> paths);
 void clearResults();
 void enableResultActions(bool on);
 void setRegexMode();
+void sourceChanged();
+void refreshView();
+void updateDetail();
+void layoutPanel();
+void placeFilter();
+void showFindingDetails(ur::Finding f);
+std::wstring tokenTime(int64_t t);
+std::wstring ago(int64_t secs);
+uint32_t findingPid(const ur::Finding& f);
+void drawLoad(HDC dc);
+void chipTips(HWND main);
 
 bool isChecked(HWND h);
 void setChecked(HWND h, bool on);
@@ -491,18 +569,37 @@ HWND mkButton(HWND p, const wchar_t* t, int id, DWORD style = 0) {
 }
 HWND mkPush(HWND p, const wchar_t* t, int id) { return mkButton(p, t, id, BS_OWNERDRAW); }
 HWND mkChip(HWND p, const wchar_t* t, int id) { return mkButton(p, t, id, BS_OWNERDRAW); }
-HWND mkSection(HWND p, const wchar_t* t) {
-    return CreateWindowExW(0, L"STATIC", t, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-                           0, 0, 0, 0, p, nullptr, nullptr, nullptr);
-}
-
+/* GDI+: smooth corners. rad = corner diameter, as GDI's RoundRect takes it */
 void roundRect(HDC dc, RECT r, int rad, COLORREF fill, COLORREF border) {
-    HBRUSH b = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, pen);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
-    SelectObject(dc, ob); SelectObject(dc, op);
-    DeleteObject(b); DeleteObject(pen);
+    using namespace Gdiplus;
+    const float w = float(r.right - r.left), h = float(r.bottom - r.top);
+    if (w < 1 || h < 1) return;
+    auto col = [](COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); };
+    auto path = [&](GraphicsPath& p, float in) {
+        const float x = r.left + in, y = r.top + in, pw = w - in * 2, ph = h - in * 2;
+        const float d = std::min({float(rad) - in * 2, pw, ph});
+        if (d < 1) { p.AddRectangle(RectF(x, y, pw, ph)); return; }
+        p.AddArc(x, y, d, d, 180, 90); p.AddArc(x + pw - d, y, d, d, 270, 90);
+        p.AddArc(x + pw - d, y + ph - d, d, d, 0, 90); p.AddArc(x, y + ph - d, d, d, 90, 90);
+        p.CloseFigure();
+    };
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    GraphicsPath f; path(f, 0);
+    SolidBrush b(col(border));      /* the border is the outer shape, the fill sits one pixel inside */
+    g.FillPath(&b, &f);
+    if (fill == border) return;
+    GraphicsPath in; path(in, 1);
+    SolidBrush bi(col(fill)); g.FillPath(&bi, &in);
+}
+void fillRect(HDC dc, const RECT& r, COLORREF c) { SetDCBrushColor(dc, c); FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH)); }
+void chevron(HDC dc, int cx, int cy, COLORREF c, bool up = false) {
+    using namespace Gdiplus;
+    Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+    Pen pen(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)), std::max(1.2f, 1.5f * g_dpi / 96));
+    const float a = 4.0f * g_dpi / 96, h = up ? -a / 2 : a / 2;
+    const PointF v[3] = {{cx - a, cy - h}, {float(cx), cy + h}, {cx + a, cy - h}};
+    g.DrawLines(&pen, v, 3);
 }
 
 void inkText(HDC dc, const wchar_t* t, RECT r, HFONT f, COLORREF c, UINT fmt, int track = 0) {
@@ -518,6 +615,25 @@ void inkText(HDC dc, const wchar_t* t, RECT r, HFONT f, COLORREF c, UINT fmt, in
 void darkTitle(HWND h) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+}
+/* popup menus follow the app's dark mode; uxtheme has it by ordinal only, from Windows 10 1903 on */
+void darkMenus() {
+    OSVERSIONINFOW v{sizeof(v)};
+    auto ver = (LONG(WINAPI*)(OSVERSIONINFOW*))(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux || !ver || ver(&v) != 0 || v.dwBuildNumber < 18362) return;
+    auto mode = (int(WINAPI*)(int))(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto flush = (void(WINAPI*)())(void*)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (mode) mode(2 /*ForceDark*/);
+    if (flush) flush();
+}
+/* a menu hanging under its button; returns the chosen id */
+int dropMenu(HWND button, HMENU menu) {
+    RECT r; GetWindowRect(button, &r);
+    TPMPARAMS keep{sizeof(keep), r};
+    const int id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + S(3), g_main, &keep);
+    DestroyMenu(menu);
+    return id;
 }
 
 /* a combo's open list hangs under its rounded field (g_fields[ref]), as wide, with round corners on Win11 */
@@ -562,6 +678,7 @@ LRESULT CALLBACK dropSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD
     return DefSubclassProc(h, msg, wp, lp);
 }
 /* the closed combo: field colour, text, chevron. The rounded field around it is the parent's */
+std::wstring controlText(HWND h);
 LRESULT CALLBACK comboSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
@@ -570,23 +687,42 @@ LRESULT CALLBACK comboSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
         HBRUSH b = CreateSolidBrush(kBg2); FillRect(dc, &r, b); DeleteObject(b);
         const int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
         const int cw = S(18);
-        if (sel >= 0) {
+        RECT tr = r; tr.left += S(2); tr.right -= cw + S(8);
+        const UINT fmt = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        auto two = [&](const std::wstring& a, const std::wstring& b) {     /* name, then what is known about it */
+            HFONT of = (HFONT)SelectObject(dc, g_fontBold);
+            SIZE sz{}; GetTextExtentPoint32W(dc, a.c_str(), (int)a.size(), &sz);
+            SelectObject(dc, of);
+            inkText(dc, a.c_str(), tr, g_fontBold, kText, fmt);
+            tr.left += sz.cx + S(10);
+            if (tr.left < tr.right) inkText(dc, b.c_str(), tr, g_fontUi, kText2, fmt);
+        };
+        const std::wstring typed = controlText(g_search);
+        if (!g_chosenPaths.empty()) {
+            std::error_code ec;
+            const auto& p = g_chosenPaths[0];
+            if (g_chosenPaths.size() > 1) two(std::to_wstring(g_chosenPaths.size()) + L" paths", p.parent_path().wstring());
+            else two(p.filename().empty() ? p.wstring() : p.filename().wstring(),
+                     (std::filesystem::is_directory(p, ec) ? L"folder in " : L"file in ") + p.parent_path().wstring());
+        }
+        else if (isChecked(g_catch) && typed.find_first_not_of(L' ') != std::wstring::npos)
+            inkText(dc, g_scanning ? L"waiting for this name, start the program now" : L"Scan will wait for this name to start",
+                    tr, g_fontUi, RGB(0xFF, 0xCF, 0x8A), fmt);
+        else if (sel >= 0) {
             const LRESULT len = SendMessageW(h, CB_GETLBTEXTLEN, sel, 0);
             if (len > 0) {
                 std::wstring t(size_t(len) + 1, L'\0');
                 SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)t.data());
-                RECT tr = r; tr.left += S(4); tr.right -= cw + S(4);
-                inkText(dc, t.c_str(), tr, g_font, IsWindowEnabled(h) ? kText : kText3, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                t.resize(size_t(len));
+                const auto at = t.rfind(L"   (");
+                if (at == std::wstring::npos) two(t, L"");
+                else two(t.substr(0, at), t.substr(at + 4, t.size() - at - 5));
             }
         }
+        else inkText(dc, typed.empty() ? L"pick a process, or drop files or folders here" : L"no running process has that in its name",
+                     tr, g_fontUi, kText3, fmt);
         const bool open = SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0;
-        HPEN pen = CreatePen(PS_SOLID, S(2) > 1 ? 2 : 1, GetFocus() == h || open ? kAccent2 : kText2);
-        HGDIOBJ op = SelectObject(dc, pen);
-        const int cx = r.right - cw / 2 - S(2), cy = (r.top + r.bottom) / 2, a = S(4);
-        POINT v[3] = {{cx - a, cy - a / 2}, {cx, cy + a / 2}, {cx + a, cy - a / 2}};
-        if (open) { v[0].y = v[2].y = cy + a / 2; v[1].y = cy - a / 2; }
-        Polyline(dc, v, 3);
-        SelectObject(dc, op); DeleteObject(pen);
+        chevron(dc, r.right - cw / 2 - S(2), (r.top + r.bottom) / 2, GetFocus() == h || open ? kAccent2 : kText2, open);
         EndPaint(h, &ps);
         return 0;
     }
@@ -611,62 +747,67 @@ void roundDrop(HWND combo, int field) {
 
 bool isMode(HWND h) { return h == g_modeUrl || h == g_modeRegex; }
 bool isChip(HWND h) {
-    for (HWND t : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath,
-                   g_pDl, g_crap, g_newOnly, g_allInst, g_ignoreChip, g_inflate, g_pJwt, g_tree, g_catch, g_bySite})
+    for (HWND t : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_pDl, g_crap,
+                   g_newOnly, g_allInst, g_ignoreChip, g_inflate, g_pJwt, g_tree, g_catch, g_bySite, g_monitor, g_details})
         if (t == h) return true;
     return false;
 }
+bool isGhost(HWND h) { return h == g_dashboard || h == g_workspace || h == g_settingsButton || h == g_about || h == g_dClose; }
+bool hasMenu(HWND h) { return h == g_process || h == g_presets || h == g_dIgnore; }
+/* the surface a control of the main window sits on */
+COLORREF behind(HWND h) {
+    for (HWND t : {g_newOnly, g_ignoreChip, g_bySite, g_details, g_copy, g_save, g_editor, g_clear}) if (t == h) return kMain;
+    for (HWND t : {g_dashboard, g_workspace, g_settingsButton, g_about, g_status}) if (t == h) return kBar;
+    return kBg;
+}
+bool haveSource() {
+    if (!g_chosenPaths.empty() || SendMessageW(g_source, CB_GETCURSEL, 0, 0) >= 0) return true;
+    return isChecked(g_catch) && controlText(g_search).find_first_not_of(L' ') != std::wstring::npos;
+}
+bool keyFocus(const DRAWITEMSTRUCT* d) { return (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT); }
 
 void drawPush(const DRAWITEMSTRUCT* d) {
     const bool dis = (d->itemState & ODS_DISABLED) != 0;
     const bool down = (d->itemState & ODS_SELECTED) != 0;
     const bool hot = (SendMessageW(d->hwndItem, BM_GETSTATE, 0, 0) & BST_HOT) != 0;
-    const bool prim = d->hwndItem == g_scan;
-    COLORREF fill, bord, ink;
-    if (prim) {
-        fill = dis ? kBg3 : (down ? kAccent : (hot ? kAccentHot : kAccent));
-        bord = dis ? kBDef : fill;
-        ink = dis ? kText3 : RGB(0xFF, 0xFF, 0xFF);
-    } else {
-        fill = dis ? kBg : (down || hot ? kBg3 : kBg2);
-        bord = (d->itemState & ODS_FOCUS) ? kBFoc : kBDef;
-        ink = dis ? kText3 : kText;
-    }
-    FillRect(d->hDC, &d->rcItem, g_bgBrush);
+    const bool prim = !dis && ((d->hwndItem == g_scan && haveSource()) || d->hwndItem == g_dCopy);
+    const bool ghost = isGhost(d->hwndItem), stop = d->hwndItem == g_cancel;
+    const COLORREF back = behind(d->hwndItem);
+    COLORREF fill = dis ? back : down || hot ? kBg3 : kHead, bord = dis ? kBSub : kBDef, ink = dis ? kBFoc : kText;
+    if (prim) { fill = bord = hot && !down ? kAccentHot : kAccent; ink = kWhite; }
+    else if (ghost) { fill = bord = dis || !(down || hot) ? back : kBg3; ink = dis ? kBFoc : hot ? kText : kText2; }
+    else if (d->hwndItem == g_scan && !dis) ink = kText2;
+    else if (stop && !dis) { bord = kBad; ink = RGB(0xFF, 0xB4, 0xB4); }
+    if (keyFocus(d)) bord = prim ? kWhite : kAccent2;
+    fillRect(d->hDC, d->rcItem, back);
     roundRect(d->hDC, d->rcItem, S(20), fill, bord);
-    wchar_t t[64] = L"";
-    GetWindowTextW(d->hwndItem, t, 64);
-    inkText(d->hDC, t, d->rcItem, g_font, ink, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    wchar_t t[128] = L"";
+    GetWindowTextW(d->hwndItem, t, 128);
+    RECT r = d->rcItem; if (d->hwndItem != g_dClose) InflateRect(&r, -S(8), 0);
+    if (hasMenu(d->hwndItem)) { r.right -= S(12); chevron(d->hDC, d->rcItem.right - S(15), (r.top + r.bottom) / 2, dis ? kBFoc : kText2); }
+    inkText(d->hDC, t, r, d->hwndItem == g_scan || stop ? g_fontBold : g_fontUi, ink,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
 void drawChip(const DRAWITEMSTRUCT* d) {
-    const bool on = isChecked(d->hwndItem);
-    const bool hot = (SendMessageW(d->hwndItem, BM_GETSTATE, 0, 0) & BST_HOT) != 0;
-    FillRect(d->hDC, &d->rcItem, g_bgBrush);
-    roundRect(d->hDC, d->rcItem, d->rcItem.bottom - d->rcItem.top,
-              on ? kAccentMuted : kBg, on ? kAccent : (hot ? kBFoc : kBDef));
+    const bool on = isChecked(d->hwndItem), dis = (d->itemState & ODS_DISABLED) != 0;
+    const bool hot = !dis && (SendMessageW(d->hwndItem, BM_GETSTATE, 0, 0) & BST_HOT) != 0;
+    const COLORREF back = behind(d->hwndItem);
+    fillRect(d->hDC, d->rcItem, back);
+    roundRect(d->hDC, d->rcItem, d->rcItem.bottom - d->rcItem.top, on ? kAccentMuted : hot ? kBg2 : back,
+              keyFocus(d) ? kAccent2 : dis ? kBSub : on ? kAccent : hot ? kBFoc : kBDef);
     wchar_t t[64] = L"";
     GetWindowTextW(d->hwndItem, t, 64);
-    inkText(d->hDC, t, d->rcItem, g_font, on ? kAccent2 : kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    inkText(d->hDC, t, d->rcItem, g_fontUi, dis ? kBFoc : on ? kOnInk : kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 }
 
 void drawMode(const DRAWITEMSTRUCT* d) {
     const bool on = isChecked(d->hwndItem);
-    HBRUSH b = CreateSolidBrush(kBg);
-    FillRect(d->hDC, &d->rcItem, b);
-    DeleteObject(b);
+    fillRect(d->hDC, d->rcItem, kBar);
     wchar_t t[64] = L"";
     GetWindowTextW(d->hwndItem, t, 64);
-    if (on) roundRect(d->hDC, d->rcItem, S(16), kAccent, kAccent);
-    inkText(d->hDC, t, d->rcItem, g_font, on ? RGB(0xFF, 0xFF, 0xFF) : kText2,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-}
-
-void drawSection(const DRAWITEMSTRUCT* d) {
-    FillRect(d->hDC, &d->rcItem, g_bgBrush);
-    wchar_t t[64] = L"";
-    GetWindowTextW(d->hwndItem, t, 64);
-    inkText(d->hDC, t, d->rcItem, g_fontHdr, kText2, DT_SINGLELINE | DT_VCENTER, S(2));
+    if (on || keyFocus(d)) roundRect(d->hDC, d->rcItem, S(16), on ? kAccent : kBar, keyFocus(d) ? kAccent2 : kAccent);
+    inkText(d->hDC, t, d->rcItem, g_fontUi, on ? kWhite : kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 }
 
 void drawCombo(const DRAWITEMSTRUCT* d) {
@@ -679,10 +820,10 @@ void drawCombo(const DRAWITEMSTRUCT* d) {
     std::wstring text(size_t(len) + 1, L'\0');
     SendMessageW(d->hwndItem, CB_GETLBTEXT, d->itemID, (LPARAM)text.data());
     const wchar_t* t = text.c_str();
-    HFONT of = (HFONT)SelectObject(d->hDC, g_font);
+    HFONT of = (HFONT)SelectObject(d->hDC, g_fontUi);
     SetBkMode(d->hDC, TRANSPARENT);
     SetTextColor(d->hDC, kText);
-    RECT r = d->rcItem; r.left += S(6);
+    RECT r = d->rcItem; r.left += S(14);
     DrawTextW(d->hDC, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     SelectObject(d->hDC, of);
 }
@@ -702,39 +843,42 @@ void drawCheck(const NMCUSTOMDRAW* d) {
         Polyline(d->hdc, v, 3);
         SelectObject(d->hdc, op); DeleteObject(pen);
     }
-    wchar_t t[32] = L"";
-    GetWindowTextW(d->hdr.hwndFrom, t, 32);
+    wchar_t t[96] = L"";
+    GetWindowTextW(d->hdr.hwndFrom, t, 96);
     r.left = k.right + S(6);
     inkText(d->hdc, t, r, g_font, kText, DT_SINGLELINE | DT_VCENTER);
 }
 
 void setFont(HWND h, HFONT f) { SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE); }
 
-int textW(HWND h, HFONT f, int track = 0) {
-    wchar_t t[128] = L"";
-    GetWindowTextW(h, t, 128);
-    HDC dc = GetDC(h);
+int textW(const wchar_t* t, HFONT f, int track = 0) {
+    HDC dc = GetDC(nullptr);
     HFONT of = (HFONT)SelectObject(dc, f);
     SIZE sz{};
     GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz);
     SelectObject(dc, of);
-    ReleaseDC(h, dc);
+    ReleaseDC(nullptr, dc);
     return sz.cx + track * (int)wcslen(t);
+}
+int textW(HWND h, HFONT f) {
+    wchar_t t[128] = L"";
+    GetWindowTextW(h, t, 128);
+    return textW(t, f);
 }
 
 void makeFonts() {
-    if (g_font) DeleteObject(g_font);
-    if (g_fontHdr) DeleteObject(g_fontHdr);
-    if (g_fontMono) DeleteObject(g_fontMono);
-    g_fontMono = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             FIXED_PITCH | FF_MODERN, L"Consolas");
-    g_font = CreateFontW(-S(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_fontHdr = CreateFontW(-S(12), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    auto make = [](HFONT& f, int px, int weight, const wchar_t* face, DWORD pitch) {
+        if (f) DeleteObject(f);
+        f = CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, pitch, face);
+    };
+    make(g_fontMono, 14, FW_NORMAL, L"Consolas", FIXED_PITCH | FF_MODERN);
+    make(g_fontList, 13, FW_NORMAL, L"Consolas", FIXED_PITCH | FF_MODERN);
+    make(g_font, 15, FW_NORMAL, L"Segoe UI", DEFAULT_PITCH | FF_DONTCARE);
+    make(g_fontUi, 13, FW_NORMAL, L"Segoe UI", DEFAULT_PITCH | FF_DONTCARE);
+    make(g_fontBold, 14, FW_SEMIBOLD, L"Segoe UI", DEFAULT_PITCH | FF_DONTCARE);
+    make(g_fontBig, 22, FW_SEMIBOLD, L"Segoe UI", DEFAULT_PITCH | FF_DONTCARE);
+    make(g_fontHdr, 11, FW_SEMIBOLD, L"Segoe UI", DEFAULT_PITCH | FF_DONTCARE);
 }
 struct Toggle { HWND h; bool on; };
 std::vector<Toggle> g_toggles;
@@ -1062,7 +1206,7 @@ LRESULT CALLBACK PresetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     if (on) setChecked(control, true);
             }
             SetWindowTextW(g_peStatus, (L"Active profile: " + std::to_wstring(g_profileNames.size()) + L" presets").c_str());
-            SetWindowTextW(g_presets, (L"Profile (" + std::to_wstring(g_profileNames.size()) + L")...").c_str());
+            SetWindowTextW(g_presets, (L"Profile (" + std::to_wstring(g_profileNames.size()) + L")").c_str());
             relayout(g_main);
             return 0;
         }
@@ -1163,7 +1307,8 @@ void showAbout() {
     s += "build " UR_STR(STRINGRIPPER_BUILD) "  " __DATE__ "\r\n\r\n";
     s += "URLs and regex out of a process, its children or files.\r\n";
     s += "Win32, C++20, static CRT, one exe, no DLLs.\r\n";
-    s += "Scan on up to 16 workers. URL match hand-rolled, regex via std::regex.\r\n";
+    s += "Workers below normal priority, count in Settings. URL match hand-rolled.\r\n";
+    s += "Regex by PCRE2 10.49 with its JIT (BSD licence, Philip Hazel, Zoltan Herczeg).\r\n";
     s += "ASCII/ANSI/UTF-8, UTF-16, Base64, Hex, escaped, gzip/zlib (own inflater).\r\n";
     s += "JWT decode, sites by the Public Suffix List (MPL 2.0, 2026-12-06).\r\n";
     s += "Reader from Akustikrausch's FXChainPlayer.\r\n";
@@ -1176,7 +1321,8 @@ void showAbout() {
 }
 
 void fillCombo() {
-    SendMessageW(g_source, CB_RESETCONTENT, 0, 0);
+    static std::vector<std::wstring> shown;
+    std::vector<std::wstring> lines;
     for (const auto& p : g_procsView) {
         wchar_t line[256];
         _snwprintf_s(line, _TRUNCATE, L"%s   (pid %u, %llu MB%s%s)",
@@ -1184,20 +1330,38 @@ void fillCombo() {
                      (unsigned long long)(p.workingSetBytes / (1024 * 1024)),
                      p.bits == 32 ? L", 32-bit" : L"",
                      p.access == fxchain::RipAccess::NeedsElevation ? L", needs admin" : L"");
-        SendMessageW(g_source, CB_ADDSTRING, 0, (LPARAM)line);
+        lines.emplace_back(line);
     }
-    if (!g_procsView.empty()) SendMessageW(g_source, CB_SETCURSEL, 0, 0);
+    if (lines == shown) { SendMessageW(g_source, CB_SETCURSEL, (WPARAM)-1, 0); return; }
+    /* combo and list would repaint for every line */
+    COMBOBOXINFO ci{sizeof(ci)}; GetComboBoxInfo(g_source, &ci);
+    for (HWND h : {g_source, ci.hwndList}) if (h) SendMessageW(h, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_source, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_source, CB_INITSTORAGE, lines.size(), 256 * lines.size());
+    for (const auto& l : lines) SendMessageW(g_source, CB_ADDSTRING, 0, (LPARAM)l.c_str());
+    for (HWND h : {ci.hwndList, g_source}) if (h) SendMessageW(h, WM_SETREDRAW, TRUE, 0);
+    if (!SendMessageW(g_source, CB_GETDROPPEDSTATE, 0, 0) && ci.hwndList) ShowWindow(ci.hwndList, SW_HIDE);    /* redraw on marks it visible */
+    InvalidateRect(g_source, nullptr, FALSE);
+    shown = std::move(lines);
 }
 
+uint32_t selectedPid();
+bool selectPid(uint32_t pid);
+/* typed text picks its first match, names that start with it before others; no text picks nothing */
 void applyProcFilter() {
-    wchar_t q[128] = L"";
-    GetWindowTextW(g_search, q, 128);
-    std::string query = lower(narrow(q));
+    const uint32_t keep = selectedPid();
+    const std::string query = lower(narrow(controlText(g_search).c_str()));
     g_procsView.clear();
     for (const auto& p : g_procsAll) {
         if (query.empty() || lower(p.name).find(query) != std::string::npos) g_procsView.push_back(p);
     }
     fillCombo();
+    if (query.empty()) { if (keep) selectPid(keep); }
+    else if (!g_procsView.empty()) {
+        auto it = std::find_if(g_procsView.begin(), g_procsView.end(), [&](const auto& p) { return lower(p.name).rfind(query, 0) == 0; });
+        SendMessageW(g_source, CB_SETCURSEL, it == g_procsView.end() ? 0 : it - g_procsView.begin(), 0);
+    }
+    sourceChanged();
 }
 
 uint32_t selectedPid() {
@@ -1206,8 +1370,17 @@ uint32_t selectedPid() {
 }
 bool selectPid(uint32_t pid) {
     for (int i = 0; i < (int)g_procsView.size(); ++i)
-        if (g_procsView[i].pid == pid) { SendMessageW(g_source, CB_SETCURSEL, i, 0); return true; }
+        if (g_procsView[i].pid == pid) { SendMessageW(g_source, CB_SETCURSEL, i, 0); sourceChanged(); return true; }
     return false;
+}
+/* the process the source field shows: none while it shows files or a name to wait for */
+uint32_t shownPid() {
+    if (!g_chosenPaths.empty()) return 0;
+    if (isChecked(g_catch) && controlText(g_search).find_first_not_of(L' ') != std::wstring::npos) return 0;
+    return selectedPid();
+}
+void sourceChanged() {
+    for (HWND h : {g_source, g_scan}) InvalidateRect(h, nullptr, FALSE);
 }
 
 void sortProcs() {
@@ -1217,9 +1390,11 @@ void sortProcs() {
               });
 }
 void refreshProcesses() {
+    const uint32_t keep = selectedPid();
     g_procsAll = fxchain::ripBackend().enumerate();
     sortProcs();
     applyProcFilter();
+    if (keep) selectPid(keep);
 }
 
 /* poll: drop results whose process has exited. the full process list is costly (handles,
@@ -1239,6 +1414,7 @@ struct ResultSlot {
     std::string context;
     bool hasComparison = false;
     std::wstring status = L"Ready.", filter;
+    Outcome outcome = Outcome::Idle;
     uint32_t pid = 0;
     std::vector<uint32_t> pids;
 } g_otherSlot;
@@ -1305,11 +1481,8 @@ void pickFile() {
 
 void setSourcePaths(std::vector<std::filesystem::path> paths) {
     g_chosenPaths = std::move(paths);
-    std::error_code ec;
-    std::wstring info = g_chosenPaths.size() > 1
-        ? std::to_wstring(g_chosenPaths.size()) + L" paths"
-        : (std::filesystem::is_directory(g_chosenPaths[0], ec) ? L"Folder: " : L"File: ") + g_chosenPaths[0].wstring();
-    SetWindowTextW(g_srcInfo, (info + L"   (pick a process to clear)").c_str());
+    SetWindowTextW(g_search, L"");      /* one source at a time in the field */
+    sourceChanged();
 }
 
 void onDrop(HDROP drop) {
@@ -1323,7 +1496,7 @@ void onDrop(HDROP drop) {
     DragFinish(drop);
     if (paths.empty()) return;
     setSourcePaths(std::move(paths));
-    SetWindowTextW(g_status, L"Dropped. Hit Scan.");
+    SetWindowTextW(g_status, L"Dropped. Press Scan.");
 }
 
 /*--- group headers ---*/
@@ -1332,6 +1505,14 @@ int pillAt(POINT pt);
 void copyGroup(int group);
 LRESULT CALLBACK resultsSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_DROPFILES) { onDrop((HDROP)wp); return 0; }
+    if (msg == WM_PAINT) {      /* the dark theme draws column lines below the last row */
+        const LRESULT res = DefSubclassProc(h, msg, wp, lp);
+        RECT r, last{}; GetClientRect(h, &r);
+        if (!g_rows.empty() && ListView_GetItemRect(h, (int)g_rows.size() - 1, &last, LVIR_BOUNDS) && last.bottom < r.bottom) {
+            HDC dc = GetDC(h); r.top = last.bottom; fillRect(dc, r, kCard); ReleaseDC(h, dc);
+        }
+        return res;
+    }
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
         const int row = pillAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (row >= 0) { copyGroup(g_rows[row].group); return 0; }
@@ -1354,25 +1535,14 @@ LRESULT CALLBACK resultsSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DW
         if (cd->hdr.code == NM_CUSTOMDRAW && cd->hdr.hwndFrom == ListView_GetHeader(h)) {
             if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
-            HBRUSH b = CreateSolidBrush(kCard);
-            FillRect(cd->hdc, &cd->rc, b);
-            DeleteObject(b);
+            fillRect(cd->hdc, cd->rc, kCard);
             wchar_t t[64] = L"";
             HDITEMW hi{};
             hi.mask = HDI_TEXT; hi.pszText = t; hi.cchTextMax = 64;
             Header_GetItem(cd->hdr.hwndFrom, (int)cd->dwItemSpec, &hi);
-            HFONT of = (HFONT)SelectObject(cd->hdc, g_font);
-            SetBkMode(cd->hdc, TRANSPARENT);
-            SetTextColor(cd->hdc, kText2);
-            RECT tr = cd->rc; tr.left += S(6);
-            DrawTextW(cd->hdc, t, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            SelectObject(cd->hdc, of);
-            HPEN pen = CreatePen(PS_SOLID, 1, kBSub), op = (HPEN)SelectObject(cd->hdc, pen);
-            MoveToEx(cd->hdc, cd->rc.right - 1, cd->rc.top + S(5), nullptr);
-            LineTo(cd->hdc, cd->rc.right - 1, cd->rc.bottom - S(5));
-            MoveToEx(cd->hdc, cd->rc.left, cd->rc.bottom - 1, nullptr);
-            LineTo(cd->hdc, cd->rc.right, cd->rc.bottom - 1);
-            SelectObject(cd->hdc, op); DeleteObject(pen);
+            RECT tr = cd->rc; tr.left += cd->dwItemSpec ? S(6) : S(14);
+            inkText(cd->hdc, t, tr, g_fontHdr, kText3, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS, S(1));
+            fillRect(cd->hdc, {cd->rc.left, cd->rc.bottom - 1, cd->rc.right, cd->rc.bottom}, kBSub);
             return CDRF_SKIPDEFAULT;
         }
     }
@@ -1405,14 +1575,33 @@ ur::Options gatherOptions() {
     return o;
 }
 
-void updateModeVisibility() {
-    bool regex = isChecked(g_modeRegex);
-    int rx = regex ? SW_SHOW : SW_HIDE;
-    for (HWND h : {g_presetLabel, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl,
-                   g_customLabel, g_custom, g_presets, g_presetPick})
-        ShowWindow(h, rx);
-    ShowWindow(g_urlHint, regex ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_crap, regex ? SW_HIDE : SW_SHOW);
+/* what is on screen follows from mode, scan and results alone */
+View viewNow() {
+    if (!g_rows.empty()) return View::List;
+    return !g_scanning && g_outcome == Outcome::Idle && g_lastResults.empty() ? View::Start : View::Empty;
+}
+void showControls() {
+    const bool regex = isChecked(g_modeRegex), busy = g_scanning, results = g_view != View::Start;
+    auto show = [](std::initializer_list<HWND> hs, bool on) { for (HWND h : hs) ShowWindow(h, on ? SW_SHOWNA : SW_HIDE); };
+    show({g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl, g_custom, g_presets}, regex);
+    show({g_crap}, !regex);
+    show({g_scan}, !busy); show({g_pause, g_cancel}, busy);
+    show({g_filter, g_newOnly, g_ignoreChip, g_copy, g_save, g_editor, g_clear, g_details}, results);
+    show({g_bySite}, results && !regex);
+    show({g_results}, g_view == View::List);
+}
+void updateModeVisibility() { g_view = viewNow(); showControls(); }
+void refreshView() {
+    const View v = viewNow();
+    if (v != g_view) {
+        g_view = v;
+        showControls();
+        relayout(g_main);
+    }
+    else {
+        if (v != View::Start) placeFilter();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
 }
 
 void clearResults() {
@@ -1429,29 +1618,44 @@ void clearResults() {
     SetWindowTextW(g_filter, L"");
     g_statusFull = L"Ready.";
     SetWindowTextW(g_status, L"Ready.");
+    g_outcome = Outcome::Idle; g_countText.clear();
     enableResultActions(false);
     InvalidateRect(g_results, nullptr, TRUE);
+    updateDetail();
+    refreshView();
 }
 
 void setScanningUi(bool on) {
+    const HWND focus = GetFocus();
     g_scanning = on;
-    EnableWindow(g_scan, !on);
     EnableWindow(g_settingsButton, !on);
-    EnableWindow(g_pause, on);
-    EnableWindow(g_cancel, on);
-    for (HWND h : {g_modeUrl, g_modeRegex, g_presetPick, g_kill}) { EnableWindow(h, !on); InvalidateRect(h, nullptr, TRUE); }
-    EnableWindow(g_dump, !on && !g_dumpThread.joinable()); InvalidateRect(g_dump, nullptr, TRUE);
+    for (HWND h : {g_modeUrl, g_modeRegex, g_presets}) { EnableWindow(h, !on); InvalidateRect(h, nullptr, TRUE); }
     if (!on) { g_scanGate.setPaused(false); SetWindowTextW(g_pause, L"Pause"); }
+    g_swapAt = GetTickCount64();
+    g_view = viewNow();
+    showControls();
+    if (on && focus == g_scan) SetFocus(g_cancel);
+    if (!on && (focus == g_cancel || focus == g_pause)) SetFocus(g_scan);
+    if (on) enableResultActions(false);
+    relayout(g_main);
     /* repaint now: a fast file rescan can start and finish between ordinary
        paint cycles, which left these owner-draw buttons blank mid-scan. */
     for (HWND h : {g_scan, g_pause, g_cancel})
         RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
-    if (on) enableResultActions(false);
 }
 
 void enableResultActions(bool on) {
-    for (HWND h : {g_copy, g_save, g_editor, g_clear}) { EnableWindow(h, on); InvalidateRect(h, nullptr, TRUE); }
+    for (HWND h : {g_copy, g_save, g_editor}) { EnableWindow(h, on); InvalidateRect(h, nullptr, TRUE); }
+    EnableWindow(g_clear, !g_scanning); InvalidateRect(g_clear, nullptr, TRUE);     /* an empty result can be cleared too */
 }
+/* the hit the details panel shows: a copy, so a rebuilt list cannot swap it under a click */
+struct Detail {
+    bool has = false, group = false;
+    ur::Finding f;
+    std::string name;           /* its group */
+    std::size_t count = 0;
+} g_detail;
+bool g_detailPosted = false;
 
 int g_srcWant = 0;   /* widest source shown, so region labels stay readable */
 void populateResults(const std::vector<ur::Group>& groups) {
@@ -1462,7 +1666,7 @@ void populateResults(const std::vector<ur::Group>& groups) {
         for (int i = 0; i < (int)groups[gi].items.size(); ++i) g_rows.push_back({gi, i});
     }
     HDC measure = GetDC(g_results);
-    HFONT oldFont = (HFONT)SelectObject(measure, g_fontMono);
+    HFONT oldFont = (HFONT)SelectObject(measure, g_fontList);
     std::unordered_set<std::string> measured;
     g_srcWant = 0;
     for (const auto& g : groups) for (const auto& f : g.items) {
@@ -1476,9 +1680,22 @@ void populateResults(const std::vector<ur::Group>& groups) {
     ReleaseDC(g_results, measure);
     ListView_SetItemState(g_results, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     ListView_SetItemCountEx(g_results, (int)g_rows.size(), 0);
-    if (!g_rows.empty()) ListView_EnsureVisible(g_results, 0, FALSE);
+    /* a hit that is still there stays chosen, so a live rescan or a filter keeps the details open */
+    int at = -1;
+    if (g_detail.has && !g_detail.group)
+        for (int r = 0; r < (int)g_rows.size(); ++r) {
+            if (g_rows[r].item < 0) continue;
+            const auto& f = groups[g_rows[r].group].items[g_rows[r].item];
+            if (f.value != g_detail.f.value) continue;
+            if (at < 0) at = r;
+            if (f.source == g_detail.f.source && f.offset == g_detail.f.offset) { at = r; break; }
+        }
+    if (at >= 0) ListView_SetItemState(g_results, at, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    if (!g_rows.empty()) ListView_EnsureVisible(g_results, std::max(0, at), FALSE);
     fitColumns();
     InvalidateRect(g_results, nullptr, TRUE);
+    updateDetail();
+    refreshView();
 }
 
 /* rebuild = results, ignore list or New only changed; typing in the filter
@@ -1501,6 +1718,7 @@ void applyResultFilter(bool rebuild = true) {
         }
     }
     const std::size_t hidden = g_baseHidden;
+    g_countText.clear();
     g_viewHits.clear();
     for (const auto& g : g_base) {
         if (query.empty() || lower(g.name).find(query) != std::string::npos) { g_viewHits.push_back(g); continue; }
@@ -1514,6 +1732,8 @@ void applyResultFilter(bool rebuild = true) {
         if (!hit.items.empty()) g_viewHits.push_back(std::move(hit));
     }
     g_viewResults = ur::foldDuplicates(g_viewHits);     /* every hit is matched, then folded for the list */
+    const std::size_t shown = ur::countFindings(g_viewResults);
+    if (g_baseRows) g_countText = shown == g_baseRows ? std::to_wstring(shown) : std::to_wstring(shown) + L" of " + std::to_wstring(g_baseRows);
     populateResults(g_viewResults);
     enableResultActions(!g_viewResults.empty());
     if (query.empty() && !isChecked(g_newOnly) && !hidden) { SetWindowTextW(g_status, g_statusFull.c_str()); return; }
@@ -1524,7 +1744,7 @@ void applyResultFilter(bool rebuild = true) {
     if (hidden) add(std::to_wstring(hidden) + L" hidden by ignore list");
     wchar_t msg[256];
     _snwprintf_s(msg, _TRUNCATE, L"%zu of %zu results   (%s)",
-                 ur::countFindings(g_viewResults), g_baseRows, why.c_str());
+                 shown, g_baseRows, why.c_str());
     SetWindowTextW(g_status, msg);
 }
 
@@ -1542,18 +1762,19 @@ void onDone(std::vector<ur::Group>* groups) {
     if (complete) { g_comparison.remember(g_scanContext, g_lastResults); g_previousComplete = g_lastResults; }
     if (!g_hasComparison) setChecked(g_newOnly, false);
     EnableWindow(g_newOnly, g_hasComparison);
+    g_outcome = !g_scanError.empty() || g_scanDenied ? Outcome::Failed : g_cancelFlag ? Outcome::Stopped : Outcome::Done;
     g_resultsPid = (g_scanPid && !g_scanDenied) ? g_scanPid : 0;
     g_resultsPids = g_scanDenied ? std::vector<uint32_t>{} : g_scanPids;
     wchar_t msg[256];
     const std::size_t hits = ur::countFindings(g_lastResults), shown = ur::countFindings(ur::foldDuplicates(g_lastResults));
-    _snwprintf_s(msg, _TRUNCATE, L"%zu results in %zu groups%s, sorted Z to A   (%.2f s)%s",
-                 shown, g_lastResults.size(),
+    _snwprintf_s(msg, _TRUNCATE, L"%zu %s in %zu %s%s, %.2f s%s",
+                 shown, shown == 1 ? L"result" : L"results", g_lastResults.size(), g_lastResults.size() == 1 ? L"group" : L"groups",
                  hits > shown ? (L" (" + std::to_wstring(hits) + L" hits)").c_str() : L"",
-                 g_elapsedMs.load() / 1000.0, g_cancelFlag ? L"  (cancelled)" : L"");
+                 g_elapsedMs.load() / 1000.0, g_cancelFlag ? L"  (stopped)" : L"");
     g_statusFull = msg;
     if (!g_scanError.empty()) g_statusFull = L"Scan failed: " + widen(g_scanError);
     else if (!g_cancelFlag && !g_scanDenied && !g_scanDeniedFiles && !g_progress.skipped)
-        g_statusFull = L"100.0% - " + g_statusFull;
+        g_statusFull = L"Done. " + g_statusFull;
     if (g_progress.skipped)
         g_statusFull += L" - " + std::to_wstring(g_progress.skipped.load()) + L" bytes unreadable/changed";
     if (!g_scanPids.empty()) {
@@ -1571,8 +1792,8 @@ void onDone(std::vector<ur::Group>* groups) {
     if (g_hasComparison) g_statusFull += L" - " + std::to_wstring(ur::countFindings(g_liveDelta.added)) +
         L" added, " + std::to_wstring(ur::countFindings(g_liveDelta.removed)) +
         L" removed, " + std::to_wstring(ur::countFindings(g_liveDelta.unchanged)) + L" unchanged";
-    applyResultFilter();
     setScanningUi(false);
+    applyResultFilter();
     if (complete && isChecked(g_monitor)) {
         unsigned seconds = (unsigned)std::wcstoul(controlText(g_monitorInterval).c_str(), nullptr, 10);
         SetTimer(g_main, TIMER_MONITOR, std::clamp(seconds, 1u, 3600u) * 1000u, nullptr);
@@ -1603,6 +1824,7 @@ void switchMode(bool regex) {
         std::swap(g_previousComplete, g_otherSlot.previous); std::swap(g_comparison, g_otherSlot.comparison);
         std::swap(g_liveDelta, g_otherSlot.delta); std::swap(g_scanContext, g_otherSlot.context);
         std::swap(g_hasComparison, g_otherSlot.hasComparison); std::swap(g_statusFull, g_otherSlot.status);
+        std::swap(g_outcome, g_otherSlot.outcome);
         std::swap(g_resultsPid, g_otherSlot.pid); std::swap(g_resultsPids, g_otherSlot.pids);
         std::wstring mine = controlText(g_filter);
         g_filterQuiet = true; SetWindowTextW(g_filter, g_otherSlot.filter.c_str()); g_filterQuiet = false;
@@ -1618,20 +1840,39 @@ void switchMode(bool regex) {
 }
 void setRegexMode() { switchMode(true); }
 void fillPresetPick() {
-    SendMessageW(g_presetPick, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_presetPick, CB_ADDSTRING, 0, (LPARAM)(g_userPresets.empty() ? L"No user presets" : L"Pick a preset..."));
-    int active = 0;
-    for (int i = 0; i < (int)g_userPresets.size(); ++i) {
-        SendMessageW(g_presetPick, CB_ADDSTRING, 0, (LPARAM)widen(g_userPresets[i].name).c_str());
-        if (!g_activePreset.empty() && g_userPresets[i].name == g_activePreset) active = i + 1;
-    }
-    SendMessageW(g_presetPick, CB_SETCURSEL, active, 0);
+    SetWindowTextW(g_presets, g_activePreset.empty() ? L"My presets" : widen(g_activePreset).c_str());
+    if (isChecked(g_modeRegex)) relayout(g_main);
+}
+void showPresetMenu() {
+    HMENU menu = CreatePopupMenu();
+    auto amp = [](std::wstring t) { for (std::size_t i = 0; (i = t.find(L'&', i)) != std::wstring::npos; i += 2) t.insert(i, 1, L'&'); return t; };
+    for (int i = 0; i < (int)g_userPresets.size(); ++i)
+        AppendMenuW(menu, MF_STRING | (g_userPresets[i].name == g_activePreset ? MF_CHECKED : 0), 100 + i, amp(widen(g_userPresets[i].name)).c_str());
+    if (g_userPresets.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 99, L"No presets yet");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 1, L"Edit presets...");
+    const int id = dropMenu(g_presets, menu);
+    if (id == 1) showPresetEditor();
+    else if (id >= 100 && id - 100 < (int)g_userPresets.size()) { applyUserPreset(g_userPresets[id - 100]); fillPresetPick(); }
+}
+void dumpSelected();
+void killSelected();
+void showProcInfo();
+void showProcessMenu() {
+    const bool has = shownPid() != 0;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (has ? 0 : MF_GRAYED), ID_INFO, L"Info...");
+    AppendMenuW(menu, MF_STRING | (has && !g_scanning && !g_dumpThread.joinable() ? 0 : MF_GRAYED), ID_DUMP, L"Dump memory...");
+    AppendMenuW(menu, MF_STRING | (has && !g_scanning ? 0 : MF_GRAYED), ID_KILL, L"Kill...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_REFRESH, L"Refresh list");
+    if (const int id = dropMenu(g_process, menu)) SendMessageW(g_main, WM_COMMAND, id, 0);
 }
 
 void doScan() {
     KillTimer(g_main, TIMER_MONITOR);
     if (g_fileSelection.rangeEnd && g_fileSelection.rangeEnd <= g_fileSelection.rangeStart) {
-        MessageBoxW(g_main, L"Range end must be greater than range start.", L"Scan settings", MB_ICONWARNING);
+        MessageBoxW(g_main, L"Range end must be greater than range start.", L"Settings", MB_ICONWARNING);
         return;
     }
     if (g_scanning) return;
@@ -1657,8 +1898,8 @@ void doScan() {
         catchName = ur::presetTrim(narrow(controlText(g_search).c_str()));
         if (catchName.empty()) catchName = procName;
         if (catchName.empty()) {
-            MessageBoxW(g_main, L"Type the program name into the process filter (setup*.exe), or pick a process.",
-                        L"Catch on start", MB_ICONINFORMATION);
+            SetWindowTextW(g_status, L"Catch on start: type the program's name (setup*.exe) or pick a process first.");
+            SetFocus(g_search);
             return;
         }
         pid = 0;
@@ -1673,7 +1914,8 @@ void doScan() {
     }
     if (pids.size() < 2) pids.clear();
     if (!pid && paths.empty() && catchName.empty()) {
-        MessageBoxW(g_main, L"Choose a process, or drop files on the window.", L"StringRipper", MB_ICONINFORMATION);
+        SetWindowTextW(g_status, L"Nothing to scan yet: type or pick a process, or drop files on the window.");
+        SetFocus(g_search);
         return;
     }
 
@@ -1698,6 +1940,7 @@ void doScan() {
     g_catchName = catchName; g_catchCaught = 0; g_catchPasses = 0;
     g_progress.reset();
     g_scanError.clear();
+    g_outcome = Outcome::Idle;
     setScanningUi(true);
     SetWindowTextW(g_filter, L"");
     SetWindowTextW(g_status, L"Preparing scan...");
@@ -1817,15 +2060,22 @@ std::filesystem::path appDataDir() {
 std::filesystem::path dataFile(const wchar_t* name) { return appDataDir() / name; }
 std::filesystem::path workspaceDatabase() { return dataFile(L"workspace.sqlite"); }
 
+void ignoreCount() {     /* the chip says how many rules there are */
+    const auto n = std::count_if(g_ignoreLines.begin(), g_ignoreLines.end(), [](const std::string& l) { return !ur::UpdatePrefs::trim(l).empty(); });
+    SetWindowTextW(g_ignoreChip, n ? (L"Ignore list \u00B7 " + std::to_wstring(n)).c_str() : L"Ignore list");
+    relayout(g_main);
+}
 void loadIgnoreRules() {
     try { ur::SessionStore db(workspaceDatabase()); g_ignoreLines = db.ignoreRules(); }
     catch (const std::exception&) { g_ignoreLines.clear(); }
     g_ignore = ur::IgnoreRules::parse(g_ignoreLines);
+    ignoreCount();
 }
 void saveIgnoreRules() {
     try { ur::SessionStore db(workspaceDatabase()); db.setIgnoreRules(g_ignoreLines); }
     catch (const std::exception& e) { MessageBoxW(g_main, widen(e.what()).c_str(), L"Ignore list", MB_ICONERROR); }
     g_ignore = ur::IgnoreRules::parse(g_ignoreLines);
+    ignoreCount();
     applyResultFilter();
 }
 
@@ -1931,7 +2181,7 @@ void wsApplyOptions(const ur::Options& o) {
     setChecked(g_pDl, has("fileurl")); setChecked(g_crap, o.dropCrap);
     setChecked(g_pJwt, has("jwt")); setChecked(g_inflate, o.inflate);
     SetWindowTextW(g_custom, widen(o.customRegex).c_str());
-    SetWindowTextW(g_presets, o.extraPatterns.empty() ? L"User presets..." : L"Profile loaded...");
+    SetWindowTextW(g_presets, o.extraPatterns.empty() ? L"My presets" : L"Profile loaded");
     updateModeVisibility(); relayout(g_main);
 }
 LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1985,7 +2235,7 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 ur::SessionStore db(workspaceDatabase());
                 auto session = db.loadSession(g_wsIndex[selected[0]].id);
                 g_lastResults = std::move(session.groups);
-                g_resultsPid = 0; g_resultsPids.clear();
+                g_resultsPid = 0; g_resultsPids.clear(); g_outcome = Outcome::Done;
                 g_comparison.clear(); g_hasComparison = false; g_newResults.clear();
                 setChecked(g_newOnly, false); EnableWindow(g_newOnly, FALSE);
                 g_statusFull = L"Opened session: " + widen(session.name);
@@ -2086,7 +2336,7 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     if (it == g_procsAll.end()) throw std::runtime_error("Favorite process is not running");
                     SetWindowTextW(g_search, L""); applyProcFilter();
                     if (!selectPid(it->pid)) throw std::runtime_error("Could not select favorite process");
-                    g_chosenPaths.clear();
+                    g_chosenPaths.clear(); sourceChanged();
                     DestroyWindow(h);
                 } else {
                     auto path = ur::pathFromUtf8(target);
@@ -2168,9 +2418,9 @@ void showDashboard() {
 }
 
 enum : int { SS_INCLUDE = 6200, SS_EXCLUDE, SS_MIN, SS_MAX, SS_AFTER, SS_BEFORE,
-             SS_START, SS_END, SS_APPLY, SS_CANCEL };
+             SS_START, SS_END, SS_APPLY, SS_CANCEL, SS_WORKERS, SS_BNAME, SS_BPATH, SS_BROWSE, SS_BMENU, SS_UPDATE, SS_CHECK };
 HWND g_ss = nullptr, g_ssInclude, g_ssExclude, g_ssMin, g_ssMax, g_ssAfter, g_ssBefore,
-     g_ssStart, g_ssEnd;
+     g_ssStart, g_ssEnd, g_ssWorkers, g_ssBName, g_ssBPath, g_ssBMenu, g_ssUpdate;
 std::wstring dateString(int64_t stamp) {
     if (!stamp) return {};
     std::time_t t = static_cast<std::time_t>(stamp);
@@ -2204,34 +2454,80 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         darkTitle(h);
-        peCtl(h, L"STATIC", L"File selection and scan range", 0, 0, 20, 14, 540, 25);
-        auto row = [&](const wchar_t* label, int id, int y, HWND& field, const std::wstring& value) {
-            peCtl(h, L"STATIC", label, 0, 0, 20, y + 4, 160, 22);
-            field = peCtl(h, L"EDIT", value.c_str(), id, ES_AUTOHSCROLL | WS_BORDER,
-                          185, y, 375, 27);
+        auto text = [&](const std::wstring& t, int x, int y, int w) { return peCtl(h, L"STATIC", t.c_str(), 0, 0, x, y, w, 22); };
+        auto edit = [&](int id, int x, int y, int w, const std::wstring& value, DWORD style = 0) {
+            return peCtl(h, L"EDIT", value.c_str(), id, ES_AUTOHSCROLL | WS_BORDER | style, x, y, w, 27);
         };
-        row(L"Include patterns", SS_INCLUDE, 50, g_ssInclude, widen(g_fileSelection.include));
-        row(L"Exclude paths/patterns", SS_EXCLUDE, 88, g_ssExclude, widen(g_fileSelection.exclude));
-        row(L"Minimum bytes", SS_MIN, 126, g_ssMin,
-            g_fileSelection.minSize ? std::to_wstring(g_fileSelection.minSize) : L"");
-        row(L"Maximum bytes", SS_MAX, 164, g_ssMax,
-            g_fileSelection.maxSize ? std::to_wstring(g_fileSelection.maxSize) : L"");
-        row(L"Modified after", SS_AFTER, 202, g_ssAfter, dateString(g_fileSelection.modifiedAfter));
-        row(L"Modified before", SS_BEFORE, 240, g_ssBefore, dateString(g_fileSelection.modifiedBefore));
-        row(L"Range start", SS_START, 278, g_ssStart,
-            g_fileSelection.rangeStart ? std::to_wstring(g_fileSelection.rangeStart) : L"");
-        row(L"Range end (exclusive)", SS_END, 316, g_ssEnd,
-            g_fileSelection.rangeEnd ? std::to_wstring(g_fileSelection.rangeEnd) : L"");
-        peCtl(h, L"STATIC", L"Patterns: *.txt, *.log. Separate with commas. Empty size/date/range = no limit.",
-              0, 0, 20, 355, 540, 30);
-        peCtl(h, L"BUTTON", L"Apply", SS_APPLY, BS_DEFPUSHBUTTON, 344, 400, 102, 30);
-        peCtl(h, L"BUTTON", L"Cancel", SS_CANCEL, BS_PUSHBUTTON, 456, 400, 104, 30);
+        auto head = [&](const wchar_t* t, int y) { SendMessageW(text(t, 24, y, 560), WM_SETFONT, (WPARAM)g_fontHdr, TRUE); };
+        auto hint = [&](const std::wstring& t, int x, int y) { SendMessageW(text(t, x, y, 616 - x), WM_SETFONT, (WPARAM)g_fontUi, TRUE); };
+        auto num = [](uint64_t v) { return v ? std::to_wstring(v) : std::wstring(); };
+        const int L = 24, X = 150, R = 616;
+        head(L"CPU", 18);
+        text(L"Workers", L, 44, 120);
+        g_ssWorkers = edit(SS_WORKERS, X, 40, 64, g_settings.workers ? std::to_wstring(g_settings.workers) : L"", ES_NUMBER);
+        hint(L"1 to 64, empty = automatic, " + std::to_wstring(ur::autoThreads()) + L" here. Fewer workers, less load.", X + 76, 45);
+
+        head(L"BROWSER FOR \"OPEN IN ...\"", 88);
+        text(L"Name", L, 114, 120); g_ssBName = edit(SS_BNAME, X, 110, 200, widen(g_settings.browserName));
+        text(L"Program", L, 148, 120); g_ssBPath = edit(SS_BPATH, X, 144, R - X - 100, widen(g_settings.browserPath));
+        peCtl(h, L"BUTTON", L"Browse...", SS_BROWSE, BS_PUSHBUTTON, R - 92, 143, 92, 29);
+        g_ssBMenu = peCtl(h, L"BUTTON", L"Show it in the right-click menu and in Details", SS_BMENU, BS_AUTOCHECKBOX, X, 178, R - X, 24);
+        SendMessageW(g_ssBMenu, BM_SETCHECK, g_settings.browserMenu ? BST_CHECKED : BST_UNCHECKED, 0);
+        hint(L"Only this program gets the link. The system's default browser is never used.", X, 204);
+
+        head(L"FILES AND RANGE", 246);
+        text(L"Include", L, 272, 120); g_ssInclude = edit(SS_INCLUDE, X, 268, R - X, widen(g_fileSelection.include));
+        text(L"Exclude", L, 306, 120); g_ssExclude = edit(SS_EXCLUDE, X, 302, R - X, widen(g_fileSelection.exclude));
+        auto pair = [&](const wchar_t* t, int y, int a, HWND& ha, const std::wstring& va, int b, HWND& hb, const std::wstring& vb) {
+            text(t, L, y + 4, 120); ha = edit(a, X, y, 210, va); text(L"to", X + 225, y + 4, 20); hb = edit(b, R - 210, y, 210, vb);
+        };
+        pair(L"Size in bytes", 336, SS_MIN, g_ssMin, num(g_fileSelection.minSize), SS_MAX, g_ssMax, num(g_fileSelection.maxSize));
+        pair(L"Modified", 370, SS_AFTER, g_ssAfter, dateString(g_fileSelection.modifiedAfter), SS_BEFORE, g_ssBefore, dateString(g_fileSelection.modifiedBefore));
+        pair(L"Byte range", 404, SS_START, g_ssStart, num(g_fileSelection.rangeStart), SS_END, g_ssEnd, num(g_fileSelection.rangeEnd));
+        for (HWND e : {g_ssAfter, g_ssBefore}) SendMessageW(e, EM_SETCUEBANNER, TRUE, (LPARAM)L"YYYY-MM-DD");
+        for (HWND e : {g_ssInclude, g_ssExclude}) SendMessageW(e, EM_SETCUEBANNER, TRUE, (LPARAM)L"*.dll, *.exe");
+        hint(L"Empty = no limit. The byte range stops before its end, 0x hex works too.", X, 436);
+
+        head(L"UPDATES", 478);
+        g_ssUpdate = peCtl(h, L"BUTTON", L"Check for a newer version on start", SS_UPDATE, BS_AUTOCHECKBOX, L, 500, 360, 24);
+        SendMessageW(g_ssUpdate, BM_SETCHECK, g_updatePrefs.autoCheck ? BST_CHECKED : BST_UNCHECKED, 0);
+        peCtl(h, L"BUTTON", L"Check now", SS_CHECK, BS_PUSHBUTTON, R - 104, 497, 104, 30);
+        peCtl(h, L"BUTTON", L"Apply", SS_APPLY, BS_DEFPUSHBUTTON, R - 218, 552, 104, 30);
+        peCtl(h, L"BUTTON", L"Cancel", SS_CANCEL, BS_PUSHBUTTON, R - 104, 552, 104, 30);
         return 0;
+    }
+    case WM_NOTIFY: {
+        auto d = (const NMCUSTOMDRAW*)lp;
+        if (d->hdr.code != NM_CUSTOMDRAW || (d->hdr.idFrom != SS_BMENU && d->hdr.idFrom != SS_UPDATE)) break;
+        if (d->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+        drawCheck(d); return CDRF_SKIPDEFAULT;
     }
     case WM_COMMAND:
         if (LOWORD(wp) == SS_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        if (LOWORD(wp) == SS_CHECK) { startUpdateCheck(true); return 0; }
+        if (LOWORD(wp) == SS_BROWSE) {
+            wchar_t buf[4096] = L"";
+            OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = buf; ofn.nMaxFile = 4096;
+            ofn.lpstrFilter = L"Programs\0*.exe\0All files\0*.*\0";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+            if (::GetOpenFileNameW(&ofn)) {
+                SetWindowTextW(g_ssBPath, buf);
+                if (controlText(g_ssBName).empty()) SetWindowTextW(g_ssBName, std::filesystem::path(buf).stem().c_str());
+            }
+            return 0;
+        }
         if (LOWORD(wp) == SS_APPLY) {
             try {
+                Settings set = g_settings;
+                const auto workers = narrow(controlText(g_ssWorkers).c_str());
+                set.workers = workers.empty() ? 0 : (unsigned)std::strtoul(workers.c_str(), nullptr, 10);
+                if (!workers.empty() && (set.workers < 1 || set.workers > 64 || workers.find_first_not_of("0123456789") != std::string::npos))
+                    throw std::invalid_argument("Workers must be 1 to 64, or empty for automatic");
+                set.browserName = ur::UpdatePrefs::trim(narrow(controlText(g_ssBName).c_str()));
+                set.browserPath = ur::UpdatePrefs::trim(narrow(controlText(g_ssBPath).c_str()));
+                if (set.browserPath.size() > 1 && set.browserPath.front() == '"' && set.browserPath.back() == '"')
+                    set.browserPath = set.browserPath.substr(1, set.browserPath.size() - 2);
+                set.browserMenu = SendMessageW(g_ssBMenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 ur::FileSelection selection;
                 selection.include = narrow(controlText(g_ssInclude).c_str());
                 selection.exclude = narrow(controlText(g_ssExclude).c_str());
@@ -2247,10 +2543,16 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     selection.modifiedBefore < selection.modifiedAfter)
                     throw std::invalid_argument("Modified-before date must not precede modified-after date");
                 g_fileSelection = std::move(selection);
-                SetWindowTextW(g_status, L"Scan settings applied");
+                g_settings = std::move(set);
+                g_settings.save(settingsPath());
+                ur::poolSetup().threads = g_settings.workers;
+                const bool check = SendMessageW(g_ssUpdate, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                if (check != g_updatePrefs.autoCheck) { g_updatePrefs.autoCheck = check; g_updatePrefs.save(updatePrefsPath()); }
+                layoutPanel();      /* the browser button may have come or gone */
+                SetWindowTextW(g_status, L"Settings applied");
                 DestroyWindow(h);
             } catch (const std::exception& e) {
-                MessageBoxW(h, widen(e.what()).c_str(), L"Invalid scan settings", MB_ICONWARNING);
+                MessageBoxW(h, widen(e.what()).c_str(), L"Invalid settings", MB_ICONWARNING);
             }
             return 0;
         }
@@ -2273,10 +2575,10 @@ void showScanSettings() {
     wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = g_bgBrush; wc.lpszClassName = L"StringRipperScanSettings";
     RegisterClassExW(&wc);
-    RECT r{0, 0, S(580), S(445)};
+    RECT r{0, 0, S(640), S(600)};
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     EnableWindow(g_main, FALSE);
-    g_ss = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"Scan settings",
+    g_ss = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"Settings",
         WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, r.right-r.left, r.bottom-r.top,
         g_main, nullptr, wc.hInstance, nullptr);
     if (!g_ss) { EnableWindow(g_main, TRUE); return; }
@@ -2304,91 +2606,64 @@ std::wstring rowText(int row, int col) {
     }
     }
 }
-/* a header row: name, count chip, Copy all pill; false when the pill does not fit */
-bool headerParts(HWND lv, HDC dc, int row, RECT& chip, RECT& pill) {
+/* a header row: name, count chip, Copy all pill at the right; false when the pill does not fit */
+bool headerParts(HWND lv, int row, RECT& chip, RECT& pill) {
     RECT rr{}; ListView_GetItemRect(lv, row, &rr, LVIR_BOUNDS);
     const auto& g = g_viewResults[g_rows[row].group];
-    HFONT of = (HFONT)SelectObject(dc, g_fontMono);
-    std::wstring t = widen(g.name), cnt = std::to_wstring(g.items.size());
-    SIZE sz{}; GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
-    SelectObject(dc, g_font);
-    SIZE cs{}, ps{}; GetTextExtentPoint32W(dc, cnt.c_str(), (int)cnt.size(), &cs);
-    GetTextExtentPoint32W(dc, L"Copy all", 8, &ps);
-    SelectObject(dc, of);
-    const int ch = S(18), top = (rr.top + rr.bottom - ch) / 2;
-    chip = { rr.left + S(12) + sz.cx + S(10), top, 0, top + ch };
-    chip.right = chip.left + cs.cx + S(14);
-    pill = { chip.right + S(6), top, chip.right + S(6) + ps.cx + S(18), top + ch };
-    return pill.right < rr.right - S(8);
+    const int ch = S(20), top = (rr.top + rr.bottom - ch) / 2;
+    chip = { rr.left + S(14) + textW(widen(g.name).c_str(), g_fontBold) + S(10), top, 0, top + ch };
+    chip.right = chip.left + textW(std::to_wstring(g.items.size()).c_str(), g_fontUi) + S(16);
+    pill = { rr.right - S(14) - textW(L"Copy all", g_fontUi) - S(20), top, rr.right - S(14), top + ch };
+    return pill.left > chip.right + S(8);
 }
 void drawResultRow(HWND lv, HDC dc, int row) {
     if (row < 0 || row >= (int)g_rows.size()) return;
-    static HBRUSH selBrush = CreateSolidBrush(kSel), cardBrush = CreateSolidBrush(kCard);
     RECT rr{}; ListView_GetItemRect(lv, row, &rr, LVIR_BOUNDS);
     const bool sel = (ListView_GetItemState(lv, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
     const auto& g = g_viewResults[g_rows[row].group];
-    SetBkMode(dc, TRANSPARENT);
-    HFONT of = (HFONT)SelectObject(dc, g_fontMono);
-    if (g_rows[row].item < 0) {
-        FillRect(dc, &rr, sel ? selBrush : g_bgBrush);
-        HPEN pen = CreatePen(PS_SOLID, 1, kBSub), op = (HPEN)SelectObject(dc, pen);
-        MoveToEx(dc, rr.left, rr.bottom - 1, nullptr); LineTo(dc, rr.right, rr.bottom - 1);
-        SelectObject(dc, op); DeleteObject(pen);
-        std::wstring t = widen(g.name);
-        RECT tr = rr; tr.left += S(12);
-        SIZE sz{}; GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
-        SetTextColor(dc, kText);
-        DrawTextW(dc, t.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        std::wstring cnt = std::to_wstring(g.items.size());
-        SelectObject(dc, g_font);
-        const int ch = S(18);
+    const UINT one = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    const bool head = g_rows[row].item < 0;
+    fillRect(dc, rr, sel ? kSel : head ? kHead : kCard);
+    if (sel) fillRect(dc, {rr.left, rr.top, rr.left + S(3), rr.bottom}, kAccent);
+    if (head) {
         RECT chip, pill;
-        const bool fits = headerParts(lv, dc, row, chip, pill);
+        const bool fits = headerParts(lv, row, chip, pill);
+        RECT tr = rr; tr.left += S(14);
         if (chip.right < rr.right - S(8)) {
-            roundRect(dc, chip, ch, kBg, kBDef);
-            inkText(dc, cnt.c_str(), chip, g_font, kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            roundRect(dc, chip, S(20), kCard, kBSub);
+            inkText(dc, std::to_wstring(g.items.size()).c_str(), chip, g_fontUi, kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            tr.right = chip.left - S(6);
         }
+        inkText(dc, widen(g.name).c_str(), tr, g_fontBold, kName, one);
         if (fits) {
             const bool hot = g_pillHot == row;
-            roundRect(dc, pill, ch, hot ? kBg3 : kBg2, hot ? kBDef : kBSub);
-            inkText(dc, L"Copy all", pill, g_font, hot ? kText : kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            roundRect(dc, pill, S(20), hot ? kBg3 : kHead, hot ? kBFoc : kBDef);
+            inkText(dc, L"Copy all", pill, g_fontUi, hot ? kText : kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
-        SelectObject(dc, of);
         return;
     }
-    FillRect(dc, &rr, sel ? selBrush : cardBrush);
     const auto& f = g.items[g_rows[row].item];
+    auto tag = [&](const std::wstring& t, int x, Ink k) {
+        const int ch = S(19), top = (rr.top + rr.bottom - ch) / 2;
+        RECT chip{ x, top, x + textW(t.c_str(), g_fontUi) + S(14), top + ch };
+        roundRect(dc, chip, S(11), k.fill, k.fill);
+        inkText(dc, t.c_str(), chip, g_fontUi, k.ink, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    };
     int x = rr.left;
     for (int c = 0; c < 4; ++c) {
         const int w = ListView_GetColumnWidth(lv, c);
-        RECT cr{ x + S(6), rr.top, x + w - S(6), rr.bottom };
+        RECT cr{ x + (c ? S(6) : S(14)), rr.top, x + w - S(6), rr.bottom };
         x += w;
-        std::wstring t = rowText(row, c);
-        if (c == 1) {
-            SelectObject(dc, g_font);
-            SIZE sz{}; GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
-            const int ch = S(20);
-            RECT chip{ cr.left, (rr.top + rr.bottom - ch) / 2, cr.left + sz.cx + S(14), (rr.top + rr.bottom - ch) / 2 + ch };
-            roundRect(dc, chip, S(12), kBg3, kBg3);
-            inkText(dc, t.c_str(), chip, g_font, kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-            SelectObject(dc, g_fontMono);
-            continue;
-        }
+        const std::wstring t = rowText(row, c);
+        if (c == 1) { tag(t, cr.left, encInk(f.enc)); continue; }
         if (c == 0 && f.occurrences > 1) {
-            std::wstring times = L"\u00D7" + std::to_wstring(f.occurrences);
-            SelectObject(dc, g_font);
-            SIZE sz{}; GetTextExtentPoint32W(dc, times.c_str(), (int)times.size(), &sz);
-            const int ch = S(18);
-            RECT chip{ cr.right - sz.cx - S(12), (rr.top + rr.bottom - ch) / 2, cr.right, (rr.top + rr.bottom - ch) / 2 + ch };
-            roundRect(dc, chip, ch, kBg, kBDef);
-            inkText(dc, times.c_str(), chip, g_font, kText2, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-            SelectObject(dc, g_fontMono);
-            cr.right = chip.left - S(6);
+            const std::wstring times = L"\u00D7" + std::to_wstring(f.occurrences);
+            const int tw = textW(times.c_str(), g_fontUi) + S(14);
+            tag(times, cr.right - tw, encInk(ur::Enc::Ascii));
+            cr.right -= tw + S(6);
         }
-        SetTextColor(dc, c == 2 ? kText3 : kText);
-        DrawTextW(dc, t.c_str(), -1, &cr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        inkText(dc, t.c_str(), cr, g_fontList, c == 0 ? kText : c == 2 ? kText2 : kText3, one);
     }
-    SelectObject(dc, of);
 }
 
 /* the header row whose Copy all pill is under pt (list client coords), or -1 */
@@ -2396,10 +2671,8 @@ int pillAt(POINT pt) {
     LVHITTESTINFO hi{}; hi.pt = pt;
     const int row = ListView_HitTest(g_results, &hi);
     if (row < 0 || row >= (int)g_rows.size() || g_rows[row].item >= 0) return -1;
-    HDC dc = GetDC(g_results);
     RECT chip, pill;
-    const bool fits = headerParts(g_results, dc, row, chip, pill);
-    ReleaseDC(g_results, dc);
+    const bool fits = headerParts(g_results, row, chip, pill);
     return fits && PtInRect(&pill, pt) ? row : -1;
 }
 
@@ -2478,7 +2751,7 @@ struct FilterDrop final : IDropTarget {
                 paths.push_back(std::move(f));
             }
             GlobalUnlock(sm.hGlobal); ReleaseStgMedium(&sm);
-            if (!paths.empty()) { setSourcePaths(std::move(paths)); SetWindowTextW(g_status, L"Dropped. Hit Scan."); }
+            if (!paths.empty()) { setSourcePaths(std::move(paths)); SetWindowTextW(g_status, L"Dropped. Press Scan."); }
             *e = DROPEFFECT_COPY;
         }
         return S_OK;
@@ -2529,6 +2802,7 @@ void showText(const std::wstring& title, std::wstring body, int w = 680, int ht 
     WNDCLASSEXW wc{sizeof(wc)}; wc.lpfnWndProc = TextProc;
     wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = g_bgBrush; wc.lpszClassName = L"StringRipperText";
+    wc.hIcon = wc.hIconSm = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
     RECT r{0, 0, S(w), S(ht)};
     AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
@@ -2591,7 +2865,7 @@ void showFindingDetails(ur::Finding f) {
 
 /* process info: path, parent, start, user, bitness, command line, environment */
 void showProcInfo() {
-    const uint32_t pid = selectedPid();
+    const uint32_t pid = shownPid();
     if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Info", MB_ICONINFORMATION); return; }
     const auto i = ur::procInfo(pid);
     const std::wstring nr = L"not readable";
@@ -2609,12 +2883,6 @@ void showProcInfo() {
     showText(widen(i.name.empty() ? "pid " + std::to_string(pid) : i.name) + L" (pid " + std::to_wstring(pid) + L")", s, 720, 620);
 }
 
-void updateSourceHint() {
-    if (!g_chosenPaths.empty()) return;
-    SetWindowTextW(g_srcInfo, isChecked(g_catch)
-        ? L"Scan waits for the filter name (setup*.exe) and follows each new one until it exits."
-        : L"Drop files or folders on the window, or scan the selected process.");
-}
 /* byte inspector: offsets, hex and ASCII in three panes that scroll together,
    so a selection in one pane copies (or drags) only that pane's text. Starts
    with 4 KiB around the hit and grows 4 KiB at a time in either direction. */
@@ -2756,6 +3024,7 @@ LRESULT CALLBACK InspectorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_insPane[k], EM_EXLIMITTEXT, 0, -1);          // more than the 32k default once grown
             RECT pr{ pad / 2, S(4), w[k] - (k == 2 ? GetSystemMetrics(SM_CXVSCROLL) : 0) - pad / 2, hgt - S(4) };
             SendMessageW(g_insPane[k], EM_SETRECT, 0, (LPARAM)&pr);
+            SetWindowTheme(g_insPane[k], L"DarkMode_Explorer", nullptr);
             SetWindowSubclass(g_insPane[k], insPaneSub, 0, 0);
             x += w[k] + S(6);
         }
@@ -2850,27 +3119,71 @@ void inspectOffset(const ur::Finding& f, bool file) {
     g_ins.bytes = std::move(buf);
     showOffsetInspector();
 }
-void showFindingMenu(ur::Finding f) {
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, 1, L"Details and context");
-    std::error_code ec;
+/* where a hit came from, as far as it can still be opened */
+struct Origin { bool file = false; uint32_t pid = 0; std::filesystem::path path; };
+Origin originOf(const ur::Finding& f) {
+    Origin o; std::error_code ec;
     const auto path = ur::pathFromUtf8(f.source);
-    bool file = path && std::filesystem::is_regular_file(*path, ec);
-    const uint32_t pid = file ? 0 : findingPid(f);
-    const std::string process = pid ? fxchain::ripBackend().processName(pid) : std::string{};
-    if (file) AppendMenuW(menu, MF_STRING, 2, L"Open source file");
-    if (f.hasOffset && (file || pid)) AppendMenuW(menu, MF_STRING, 4, L"Inspect bytes at offset");
-    AppendMenuW(menu, MF_STRING, 3, process.empty() ? L"Favorite source" : L"Favorite process");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (path && std::filesystem::is_regular_file(*path, ec)) { o.file = true; o.path = *path; }
+    else o.pid = findingPid(f);
+    return o;
+}
+/* 0: no "Open in ...", 1: its program is missing, 2: ready */
+int browserState(const ur::Finding& f) {
+    const auto browser = ur::pathFromUtf8(g_settings.browserPath);
+    if (!g_settings.browserMenu || g_settings.browserName.empty() || !browser || browser->empty() || !ur::openableUrl(f.value)) return 0;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(*browser, ec) ? 2 : 1;
+}
+/* the chosen program and this one URL, never the shell's idea of a browser */
+void openInBrowser(const ur::Finding& f) {
+    const auto browser = ur::pathFromUtf8(g_settings.browserPath);
+    if (!browser || browserState(f) != 2) return;
+    std::wstring cmd = widen(ur::quoteArg(g_settings.browserPath) + " " + ur::quoteArg(f.value));
+    STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+    if (CreateProcessW(browser->c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       browser->parent_path().c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        SetWindowTextW(g_status, (L"Opened in " + widen(g_settings.browserName)).c_str());
+    } else SetWindowTextW(g_status, (L"Could not start " + widen(g_settings.browserName)).c_str());
+}
+const wchar_t* copyLabel() { return g_lastMode == ur::Mode::Urls ? L"Copy URL" : L"Copy value"; }
+void copyFinding(const ur::Finding& f) { if (putClipboard(f.value)) SetWindowTextW(g_status, L"Copied"); }
+void ignoreItems(HMENU menu, const ur::Finding& f) {
     if (g_lastMode == ur::Mode::Urls) AppendMenuW(menu, MF_STRING, 5, (L"Ignore " + widen(f.group)).c_str());
     AppendMenuW(menu, MF_STRING, 6, L"Ignore this value");
     AppendMenuW(menu, MF_STRING, 7, L"Edit ignore list...");
+}
+void ignoreChosen(int chosen, const ur::Finding& f) {
+    if (chosen == 7) { showIgnoreEditor(); return; }
+    if (chosen != 5 && chosen != 6) return;
+    const std::string rule = chosen == 5 ? f.group : "=" + f.value;
+    if (std::find(g_ignoreLines.begin(), g_ignoreLines.end(), rule) == g_ignoreLines.end()) g_ignoreLines.push_back(rule);
+    setChecked(g_ignoreChip, true);
+    saveIgnoreRules();
+}
+void showFindingMenu(ur::Finding f) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 8, copyLabel());
+    if (const int b = browserState(f))
+        AppendMenuW(menu, MF_STRING | (b == 2 ? 0 : MF_GRAYED), 9, (L"Open in " + widen(g_settings.browserName)).c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 1, L"Details and context");
+    const Origin from = originOf(f);
+    const std::string process = from.pid ? fxchain::ripBackend().processName(from.pid) : std::string{};
+    if (from.file) AppendMenuW(menu, MF_STRING, 2, L"Open source file");
+    if (f.hasOffset && (from.file || from.pid)) AppendMenuW(menu, MF_STRING, 4, L"Inspect bytes at offset");
+    AppendMenuW(menu, MF_STRING, 3, process.empty() ? L"Favorite source" : L"Favorite process");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ignoreItems(menu, f);
     POINT p; GetCursorPos(&p);
     int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_main, nullptr);
     DestroyMenu(menu);
     if (chosen == 1) showFindingDetails(f);
-    else if (chosen == 2 && file) ShellExecuteW(g_main, L"open", path->c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    else if (chosen == 4) inspectOffset(f, file);
+    else if (chosen == 8) copyFinding(f);
+    else if (chosen == 9) openInBrowser(f);
+    else if (chosen == 2 && from.file) ShellExecuteW(g_main, L"open", from.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else if (chosen == 4) inspectOffset(f, from.file);
     else if (chosen == 3) {
         try { ur::SessionStore db(workspaceDatabase());
               if (!process.empty()) db.setFavorite("process", process, true);
@@ -2878,13 +3191,246 @@ void showFindingMenu(ur::Finding f) {
               SetWindowTextW(g_status, process.empty() ? L"Source added to favorites" : L"Process added to favorites"); }
         catch (const std::exception& e) { MessageBoxW(g_main, widen(e.what()).c_str(), L"Favorite", MB_ICONERROR); }
     }
-    else if (chosen == 5 || chosen == 6) {
-        const std::string rule = chosen == 5 ? f.group : "=" + f.value;
-        if (std::find(g_ignoreLines.begin(), g_ignoreLines.end(), rule) == g_ignoreLines.end()) g_ignoreLines.push_back(rule);
-        setChecked(g_ignoreChip, true);
-        saveIgnoreRules();
+    else ignoreChosen(chosen, f);
+}
+
+/*--- details panel ---*/
+/* text broken anywhere it has to (URLs have no spaces), [from,to) marked; returns the height used */
+int wrapText(HDC dc, int x, int y, int w, const std::wstring& raw, HFONT font, COLORREF ink, int lineH, int maxLines, bool draw,
+             std::size_t from = 0, std::size_t to = 0) {
+    std::wstring t = raw;
+    for (wchar_t& c : t) if (c < 32) c = L' ';
+    HFONT of = (HFONT)SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    std::vector<int> dx;
+    int lines = 0;
+    for (std::size_t p = 0; p < t.size() && lines < maxLines; ++lines) {
+        const int left = (int)std::min<std::size_t>(t.size() - p, 2048);
+        dx.resize(left);
+        int fit = 0; SIZE sz{};
+        GetTextExtentExPointW(dc, t.c_str() + p, left, w, &fit, dx.data(), &sz);
+        fit = std::max(1, fit);
+        if (fit < left && IS_HIGH_SURROGATE(t[p + fit - 1])) fit = fit > 1 ? fit - 1 : 2;
+        const bool cut = lines + 1 == maxLines && p + fit < t.size();
+        if (draw) {
+            const int ly = y + lines * lineH;
+            auto at = [&](std::size_t i) { return i <= p ? 0 : dx[std::min<std::size_t>(i - p, fit) - 1]; };
+            if (from < to && from < p + fit && to > p) {
+                RECT m{ x + at(from), ly, x + at(to), ly + lineH };
+                fillRect(dc, m, RGB(0x2E, 0x29, 0x58));
+            }
+            SetTextColor(dc, ink);
+            if (cut) {
+                std::wstring l = t.substr(p, fit > 1 ? fit - 1 : 1) + L"\u2026";
+                TextOutW(dc, x, ly, l.c_str(), (int)l.size());
+            } else if (from < to) {
+                const std::size_t a = std::clamp(from, p, p + fit), b = std::clamp(to, p, p + fit);
+                TextOutW(dc, x, ly, t.c_str() + p, int(a - p));
+                SetTextColor(dc, kText);
+                TextOutW(dc, x + at(a), ly, t.c_str() + a, int(b - a));
+                SetTextColor(dc, ink);
+                TextOutW(dc, x + at(b), ly, t.c_str() + b, int(p + fit - b));
+            } else TextOutW(dc, x, ly, t.c_str() + p, fit);
+        }
+        p += fit;
     }
-    else if (chosen == 7) showIgnoreEditor();
+    SelectObject(dc, of);
+    return lines * lineH;
+}
+std::wstring detailValue() { return widen(g_detail.group ? g_detail.name : g_detail.f.value); }
+
+/* facts, token, context: drawn at -scroll, or only measured */
+int drawDetail(HDC dc, int w, int y, bool draw) {
+    const int lh = S(19), pad = S(12);
+    if (!g_detail.has) return 0;
+    auto caption = [&](const wchar_t* t) {
+        RECT r{0, y, w, y + S(16)};
+        if (draw) inkText(dc, t, r, g_fontHdr, kText3, DT_SINGLELINE | DT_VCENTER, S(1));
+        y += S(22);
+    };
+    auto card = [&](COLORREF fill, auto&& body) {
+        const int h = body(y + pad, false) + pad * 2;
+        if (draw) { roundRect(dc, {0, y, w, y + h}, S(18), fill, kBSub); body(y + pad, true); }
+        y += h + S(12);
+    };
+    using Facts = std::vector<std::pair<std::wstring, std::wstring>>;
+    auto facts = [&](const Facts& fs, int top, bool d) {
+        int at = top; const int kw = S(78);
+        for (const auto& [k, v] : fs) {
+            if (d) wrapText(dc, pad, at, kw - S(6), k, g_fontUi, kText3, lh, 1, true);
+            at += std::max(lh, wrapText(dc, pad + kw, at, w - pad * 2 - kw, v, g_fontUi, kText, lh, 4, d)) + S(3);
+        }
+        return at - top - S(3);
+    };
+    if (g_detail.group) {
+        card(kCard, [&](int top, bool d) { return facts({{L"Results", std::to_wstring(g_detail.count)}}, top, d); });
+        return y;
+    }
+    const ur::Finding& f = g_detail.f;
+    if (auto t = ur::findJwt(f.value)) {
+        const int64_t now = (int64_t)std::time(nullptr);
+        const bool old = t->hasExp && t->exp < now;
+        const std::wstring state = !t->hasExp ? L"no expiry" : old ? L"expired " + ago(now - t->exp) + L" ago" : L"valid, " + ago(t->exp - now) + L" left";
+        Facts fs;
+        auto add = [&](const wchar_t* k, const std::string& v) { if (!v.empty()) fs.emplace_back(k, widen(v)); };
+        add(L"Issuer", t->iss); add(L"Audience", t->aud); add(L"Subject", t->sub);
+        if (t->hasIat) fs.emplace_back(L"Issued", tokenTime(t->iat));
+        if (t->hasNbf) fs.emplace_back(L"Not before", tokenTime(t->nbf));
+        if (t->hasExp) fs.emplace_back(L"Expires", tokenTime(t->exp));
+        add(L"Algorithm", t->alg);
+        fs.emplace_back(L"Signature", L"not checked");
+        caption(L"TOKEN");
+        card(kCard, [&](int top, bool d) {
+            const Ink k = !t->hasExp ? encInk(ur::Enc::Ascii) : old ? Ink{RGB(0x44, 0x1F, 0x26), RGB(0xFF, 0xB4, 0xB4)} : encInk(ur::Enc::Inflated);
+            RECT chip{pad, top, pad + textW(state.c_str(), g_fontUi) + S(16), top + S(20)};
+            if (d) { roundRect(dc, chip, S(12), k.fill, k.fill); inkText(dc, state.c_str(), chip, g_fontUi, k.ink, DT_SINGLELINE | DT_CENTER | DT_VCENTER); }
+            return S(28) + facts(fs, top + S(28), d);
+        });
+    }
+    Facts fs;
+    const std::string host = ur::detail::urlHost(f.value);
+    if (!host.empty()) {
+        const std::string readable = ur::punycodeDecodeHost(host);
+        fs.emplace_back(L"Site", widen(ur::punycodeDecodeHost(ur::registrableDomain(host))));
+        fs.emplace_back(L"Host", widen(readable));
+        if (readable != host) fs.emplace_back(L"Sent as", widen(host));
+    } else fs.emplace_back(L"Pattern", widen(f.group));
+    fs.emplace_back(L"Found as", widen(ur::encName(f.enc)));
+    fs.emplace_back(L"Where", widen(f.source));
+    if (f.hasOffset) {
+        wchar_t a[32]; _snwprintf_s(a, _TRUNCATE, L"0x%llX", (unsigned long long)f.offset);
+        fs.emplace_back(L"Address", a);
+    }
+    fs.emplace_back(L"Seen", f.occurrences > 1 ? std::to_wstring(f.occurrences) + L" times, first one shown" : L"once in this scan");
+    for (const auto& [name, value] : f.captures) fs.emplace_back(widen(name), widen(value));
+    caption(L"FOUND");
+    card(kCard, [&](int top, bool d) { return facts(fs, top, d); });
+    if (!f.before.empty() || !f.after.empty()) {
+        const std::wstring a = widen(f.before), v = widen(f.value), b = widen(f.after);
+        caption(L"CONTEXT");
+        card(kBar, [&](int top, bool d) {
+            return wrapText(dc, pad, top, w - pad * 2, a + v + b, g_fontList, kText2, S(20), 40, d, a.size(), a.size() + v.size());
+        });
+    }
+    y += wrapText(dc, 0, y, w, L"Double click the row for all of it as text.", g_fontUi, kText3, lh, 2, draw);
+    return y + S(8);
+}
+LRESULT CALLBACK DetailBodyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    auto scrollTo = [&](int to) {
+        SCROLLINFO si{sizeof(si), SIF_ALL}; GetScrollInfo(h, SB_VERT, &si);
+        si.nPos = std::clamp(to, 0, std::max(0, si.nMax - (int)si.nPage + 1));
+        si.fMask = SIF_POS; SetScrollInfo(h, SB_VERT, &si, TRUE);
+        InvalidateRect(h, nullptr, FALSE);
+    };
+    SCROLLINFO si{sizeof(si), SIF_ALL};
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC paint = BeginPaint(h, &ps), dc = paint;
+        RECT r; GetClientRect(h, &r);
+        HPAINTBUFFER buf = BeginBufferedPaint(paint, &r, BPBF_COMPATIBLEBITMAP, nullptr, &dc);
+        if (!buf) dc = paint;
+        fillRect(dc, r, kBg);
+        GetScrollInfo(h, SB_VERT, &si);
+        drawDetail(dc, r.right - S(4), -si.nPos, true);
+        if (buf) EndBufferedPaint(buf, TRUE);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        GetScrollInfo(h, SB_VERT, &si);
+        scrollTo(si.nPos - GET_WHEEL_DELTA_WPARAM(wp) * S(60) / WHEEL_DELTA);
+        return 0;
+    case WM_VSCROLL:
+        GetScrollInfo(h, SB_VERT, &si);
+        switch (LOWORD(wp)) {
+        case SB_LINEUP: scrollTo(si.nPos - S(20)); break;
+        case SB_LINEDOWN: scrollTo(si.nPos + S(20)); break;
+        case SB_PAGEUP: scrollTo(si.nPos - (int)si.nPage); break;
+        case SB_PAGEDOWN: scrollTo(si.nPos + (int)si.nPage); break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION: scrollTo(si.nTrackPos); break;
+        case SB_TOP: scrollTo(0); break;
+        case SB_BOTTOM: scrollTo(si.nMax); break;
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+/* value and buttons up here, the rest in the scrolling child below */
+void layoutPanel() {
+    const bool on = !IsRectEmpty(&g_panel), hit = on && g_detail.has && !g_detail.group;
+    const int browser = hit ? browserState(g_detail.f) : 0;
+    const Origin from = hit ? originOf(g_detail.f) : Origin{};
+    SetWindowTextW(g_dCopy, g_detail.group ? L"Copy all" : copyLabel());
+    SetWindowTextW(g_dOpen, (L"Open in " + widen(g_settings.browserName)).c_str());
+    EnableWindow(g_dOpen, browser == 2);
+    EnableWindow(g_dInspect, hit && g_detail.f.hasOffset && (from.file || from.pid));
+    if (on) {
+        const int x0 = g_panel.left + S(16), right = g_panel.right - S(16);
+        int y = g_panel.top + S(10);
+        MoveWindow(g_dClose, right - S(26), y, S(26), S(24), TRUE);
+        y += S(34);
+        HDC dc = GetDC(g_main);
+        const int vh = g_detail.has ? wrapText(dc, 0, 0, right - x0, detailValue(), g_fontList, kText, S(19), 5, false) : S(60);
+        ReleaseDC(g_main, dc);
+        g_valueRect = {x0, y, right, y + vh};
+        y += vh + S(12);
+        int x = x0;
+        auto put = [&](HWND b, int extra) {
+            const int w = std::min(right - x0, textW(b, g_fontUi) + extra);
+            if (x > x0 && x + w > right) { x = x0; y += S(38); }
+            MoveWindow(b, x, y, w, S(32), TRUE);
+            x += w + S(8);
+        };
+        if (g_detail.has) put(g_dCopy, S(28));
+        if (browser) put(g_dOpen, S(28));
+        if (hit) { put(g_dInspect, S(28)); put(g_dIgnore, S(40)); }
+        y += S(46);
+        const int bh = std::max<int>(S(40), g_panel.bottom - S(8) - y);
+        RECT br{0, 0, g_panel.right - x0 - S(4), bh};
+        dc = GetDC(g_main);
+        int w = right - x0, need = drawDetail(dc, w - S(4), 0, false);
+        ReleaseDC(g_main, dc);
+        SCROLLINFO si{sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, need - 1), (UINT)bh, 0, 0};
+        SetScrollInfo(g_dBody, SB_VERT, &si, TRUE);
+        /* the bar, when needed, sits in the panel's margin */
+        MoveWindow(g_dBody, x0, y, need > bh ? w + GetSystemMetricsForDpi(SM_CXVSCROLL, g_dpi) - S(2) : w, bh, TRUE);
+    }
+    auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOWNA : SW_HIDE); };
+    show(g_dClose, on); show(g_dCopy, on && g_detail.has); show(g_dOpen, browser != 0);
+    show(g_dInspect, hit); show(g_dIgnore, hit); show(g_dBody, on && g_detail.has);
+    if (!on) return;
+    InvalidateRect(g_main, &g_panel, FALSE);
+    for (HWND h : {g_dClose, g_dCopy, g_dOpen, g_dInspect, g_dIgnore, g_dBody}) InvalidateRect(h, nullptr, FALSE);
+}
+void updateDetail() {
+    int row = ListView_GetNextItem(g_results, -1, LVNI_FOCUSED | LVNI_SELECTED);
+    if (row < 0) row = ListView_GetNextItem(g_results, -1, LVNI_SELECTED);
+    g_detail = {};
+    if (row >= 0 && row < (int)g_rows.size()) {
+        const auto& g = g_viewResults[g_rows[row].group];
+        g_detail.has = true; g_detail.name = g.name; g_detail.count = g.items.size();
+        if (g_rows[row].item < 0) g_detail.group = true;
+        else g_detail.f = g.items[g_rows[row].item];
+    }
+    layoutPanel();
+}
+/* Copy all by name: a rescan may have moved the groups */
+void copyGroupNamed(const std::string& name) {
+    for (int i = 0; i < (int)g_viewResults.size(); ++i) if (g_viewResults[i].name == name) { copyGroup(i); return; }
+}
+void detailAction(int id) {
+    if (!g_detail.has) return;
+    const Detail d = g_detail;      /* menus and windows run messages, the panel may move on */
+    if (d.group) { if (id == ID_D_COPY) copyGroupNamed(d.name); return; }
+    if (id == ID_D_COPY) copyFinding(d.f);
+    else if (id == ID_D_OPEN) openInBrowser(d.f);
+    else if (id == ID_D_INSPECT) inspectOffset(d.f, originOf(d.f).file);
+    else if (id == ID_D_IGNORE) {
+        HMENU menu = CreatePopupMenu();
+        ignoreItems(menu, d.f);
+        ignoreChosen(dropMenu(g_dIgnore, menu), d.f);
+    }
 }
 
 bool putClipboard(const std::string& text) {
@@ -2913,14 +3459,17 @@ void copyGroup(int group) {
 }
 void copySelected() {
     std::string text;
+    std::size_t n = 0;
     int i = -1;
     while ((i = ListView_GetNextItem(g_results, i, LVNI_SELECTED)) != -1) {
         const auto* f = findingAtRow(i);
         if (!f) continue;
         text += f->value;
         text += "\r\n";
+        ++n;
     }
-    putClipboard(text);
+    if (putClipboard(text)) SetWindowTextW(g_status, (L"Copied " + std::to_wstring(n) + (n == 1 ? L" value" : L" values")).c_str());
+    else if (!n) SetWindowTextW(g_status, L"Select the hits to copy first.");
 }
 
 void saveAsTxt() {
@@ -2972,139 +3521,277 @@ void sendToEditor() {
     ::ShellExecuteW(g_main, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+/* the text box leaves room for the count at its right, which grows with the results */
+void placeFilter() {
+    const RECT& f = g_fields[F_FILTER];
+    const int count = std::max(S(40), textW(g_countText.c_str(), g_fontUi) + S(20)), h = S(18);
+    RECT want{f.left + S(12), (f.top + f.bottom - h) / 2, f.right - count, (f.top + f.bottom + h) / 2}, now;
+    GetWindowRect(g_filter, &now); MapWindowPoints(nullptr, g_main, (POINT*)&now, 2);
+    if (!EqualRect(&want, &now)) MoveWindow(g_filter, want.left, want.top, want.right - want.left, h, TRUE);
+}
 void layout(int cw, int ch) {
-    const int m = S(14), rh = S(26), gap = S(14), hh = S(16), lh = S(20), hg = S(6), sp = S(8);
+    const int m = S(18), rh = S(26), bh = S(32), sp = S(8);
     const bool regex = isChecked(g_modeRegex);
     const int right = cw - m;
-    int y = m;
+    g_labels.clear(); g_seps.clear();
 
-    auto flow = [&](std::initializer_list<HWND> hs, int x, int top, int pad) {
-        for (HWND h : hs) { int w = textW(h, g_font) + pad; MoveWindow(h, x, top, w, rh, TRUE); x += w + sp; }
-        return x;
+    /* command bar: source, file, process, mode, scan */
+    const int tall = S(40), scanW = S(168), top = S(14);
+    const int fw = textW(g_file, g_fontUi) + S(28), pw = textW(g_process, g_fontUi) + S(40);
+    const int mw1 = textW(g_modeUrl, g_fontUi) + S(30), mw2 = textW(g_modeRegex, g_fontUi) + S(30), in = S(3);
+    int x = right - scanW;
+    MoveWindow(g_scan, x, top, scanW, tall, TRUE);
+    MoveWindow(g_pause, x, top, (scanW - sp) / 2, tall, TRUE);
+    MoveWindow(g_cancel, x + scanW - (scanW - sp) / 2, top, (scanW - sp) / 2, tall, TRUE);
+    const int by = top + (tall - bh) / 2;
+    x -= sp + mw1 + mw2 + in * 3;
+    g_segRect = { x, by, x + mw1 + mw2 + in * 3, by + bh };
+    MoveWindow(g_modeUrl, x + in, by + in, mw1, bh - in * 2, TRUE);
+    MoveWindow(g_modeRegex, x + in * 2 + mw1, by + in, mw2, bh - in * 2, TRUE);
+    x -= sp + pw; MoveWindow(g_process, x, by, pw, bh, TRUE);
+    x -= sp + fw; MoveWindow(g_file, x, by, fw, bh, TRUE);
+    g_fields[F_SOURCE] = { m, top, x - sp, top + tall };
+    const RECT& src = g_fields[F_SOURCE];
+    const int typeW = std::clamp<int>((src.right - src.left) / 3, S(150), S(220)), eh = S(20);
+    MoveWindow(g_search, src.left + S(36), top + (tall - eh) / 2, typeW - S(44), eh, TRUE);
+    SendMessageW(g_source, CB_SETITEMHEIGHT, (WPARAM)-1, S(24));
+    MoveWindow(g_source, src.left + typeW + S(8), top + S(5), src.right - src.left - typeW - S(16), S(420), TRUE);    /* 420 = list height */
+    RECT c; GetWindowRect(g_source, &c);
+    SetWindowPos(g_source, nullptr, src.left + typeW + S(8), top + (tall - (c.bottom - c.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    /* chip rows, wrapping */
+    int y = top + tall + S(12);
+    x = m;
+    bool sepLast = false;
+    auto room = [&](int w) {
+        if (x == m || x + w <= right) return;
+        if (sepLast) g_seps.pop_back();
+        x = m; y += rh + S(8); sepLast = false;
     };
+    auto chip = [&](HWND h) {
+        const int w = textW(h, g_fontUi) + S(22);
+        room(w); MoveWindow(h, x, y, w, rh, TRUE); x += w + sp; sepLast = false;
+    };
+    auto label = [&](const wchar_t* t, HWND next) {
+        const int w = textW(t, g_fontHdr, S(1));
+        room(w + sp + textW(next, g_fontUi) + S(22));
+        g_labels.push_back({t, {x, y, x + w + S(2), y + rh}}); x += w + sp + S(2); sepLast = false;
+    };
+    auto sep = [&] { if (x == m) return; x += S(2); g_seps.push_back({x, y + S(4), x + 1, y + rh - S(4)}); x += S(3) + sp; sepLast = true; };
+    if (regex) {
+        label(L"FIND", g_pEmail);
+        for (HWND h : {g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl}) chip(h);
+        const int prw = std::min(S(220), textW(g_presets, g_fontUi) + S(40));
+        room(S(200) + sp + prw);
+        MoveWindow(g_presets, right - prw, y - S(1), prw, rh + S(2), TRUE);
+        g_fields[F_CUSTOM] = { x, y - S(1), right - prw - sp, y + rh + S(1) };
+        MoveWindow(g_custom, x + S(11), y + S(5), g_fields[F_CUSTOM].right - x - S(22), rh - S(7), TRUE);
+        x = m; y += rh + S(10); sepLast = false;
+    }
+    label(L"SCOPE", g_allInst);
+    for (HWND h : {g_allInst, g_tree, g_catch}) chip(h);
+    const int live = textW(g_monitor, g_fontUi) + S(22), secs = S(54);
+    room(live + S(4) + secs);
+    MoveWindow(g_monitor, x, y, live, rh, TRUE); x += live + S(4);
+    g_fields[F_LIVE] = { x, y, x + secs, y + rh };
+    MoveWindow(g_monitorInterval, x + S(8), y + S(4), S(30), rh - S(7), TRUE);
+    g_labels.push_back({L"s", {x + S(40), y, x + secs, y + rh}});
+    x += secs + sp; sepLast = false;
+    sep();
+    label(L"DECODE", g_ascii);
+    for (HWND h : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate}) chip(h);
+    if (!regex) { sep(); chip(g_crap); }
+    y += rh + S(10);
+    g_progressRect = { m, y, right, y + S(3) };
+    g_topBar = { 0, 0, cw, y + S(9) };
 
-    // SOURCE
-    MoveWindow(g_secSource, m, y, S(200), hh, TRUE); y += hh + hg;
-    int rw = textW(g_refresh, g_font) + S(26), fw = textW(g_file, g_font) + S(26);
-    int setW = textW(g_settingsButton, g_font) + S(26);
-    int sw2 = cw - m * 2 - rw - fw - setW - sp * 3;
-    g_fields[0] = { m, y, m + sw2, y + rh };
-    MoveWindow(g_search, m + S(6), y + S(4), sw2 - S(12), rh - S(8), TRUE);
-    MoveWindow(g_refresh, right - fw - setW - rw - sp * 2, y, rw, rh, TRUE);
-    MoveWindow(g_file, right - fw - setW - sp, y, fw, rh, TRUE);
-    MoveWindow(g_settingsButton, right - setW, y, setW, rh, TRUE);
-    y += rh + S(5);
-    int inw = textW(g_info, g_font) + S(26), kw = textW(g_kill, g_font) + S(26), dmw = textW(g_dump, g_font) + S(26);
-    MoveWindow(g_kill, right - kw, y, kw, rh, TRUE);
-    MoveWindow(g_dump, right - kw - sp - dmw, y, dmw, rh, TRUE);
-    MoveWindow(g_info, right - kw - sp - dmw - sp - inw, y, inw, rh, TRUE);
-    MoveWindow(g_source, m + S(6), y + S(4), cw - m * 2 - S(12) - inw - dmw - kw - sp * 3, S(360), TRUE);   // 360 = dropdown height
-    { RECT cr2; GetWindowRect(g_source, &cr2); MapWindowPoints(nullptr, g_main, (POINT*)&cr2, 2);
-      InflateRect(&cr2, S(6), S(4)); g_fields[1] = cr2; }
-    y += rh + hg;
-    const int ix = flow({g_allInst, g_tree, g_catch}, m, y, S(24));
-    MoveWindow(g_srcInfo, ix + sp, y + S(3), right - ix - sp, lh, TRUE);
-    y += rh + gap;
-
-    // WHAT TO FIND
-    MoveWindow(g_secFind, m, y, S(200), hh, TRUE); y += hh + hg;
-    int mw1 = textW(g_modeUrl, g_font) + S(34), mw2 = textW(g_modeRegex, g_font) + S(34);
-    const int pad = S(3);
-    MoveWindow(g_modeUrl, m + pad, y + pad, mw1, rh - pad * 2, TRUE);
-    MoveWindow(g_modeRegex, m + pad * 2 + mw1, y + pad, mw2, rh - pad * 2, TRUE);
-    g_segRect = { m, y, m + pad * 3 + mw1 + mw2, y + rh };
-    y += rh + hg;
-    const int dy = y;
-    int cx = flow({g_crap}, m, dy, S(24));
-    MoveWindow(g_urlHint, cx + sp, dy + S(3), right - cx - sp, lh, TRUE);
-    int lw = textW(g_customLabel, g_font) + sp;
-    MoveWindow(g_presetLabel, m, dy + S(4), lw, lh, TRUE);
-    flow({g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl}, m + lw + sp, dy, S(24));
-    const int cy = dy + rh + hg;
-    MoveWindow(g_customLabel, m, cy + S(4), lw, lh, TRUE);
-    g_fields[2] = { m + lw + sp, cy, right, cy + rh };
-    int pw = textW(g_presets, g_font) + S(26), pkw = S(240);
-    g_fields[2].right = right - pw - sp - pkw - sp;
-    MoveWindow(g_presets, right - pw, cy, pw, rh, TRUE);
-    MoveWindow(g_presetPick, right - pw - sp - pkw + S(6), cy + S(4), pkw - S(12), S(300), TRUE);
-    { RECT pr; GetWindowRect(g_presetPick, &pr); MapWindowPoints(nullptr, g_main, (POINT*)&pr, 2);
-      InflateRect(&pr, S(6), S(4)); g_fields[4] = pr; }
-    MoveWindow(g_custom, m + lw + sp + S(6), cy + S(4),
-               g_fields[2].right - m - lw - sp - S(12), rh - S(8), TRUE);
-    y = regex ? (cy + rh + gap) : (dy + rh + gap);
-
-    // DECODE
-    MoveWindow(g_secDecode, m, y, S(200), hh, TRUE); y += hh + hg;
-    flow({g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate}, m, y, S(24));
-    y += rh + gap;
-
-    // scan bar
-    int sx = flow({g_scan, g_pause, g_cancel, g_monitor}, m, y, S(34));
-    MoveWindow(g_monitorInterval, sx + sp, y + S(3), S(45), rh - S(6), TRUE);
-    sx += sp + S(45);
-    MoveWindow(g_status, sx + sp, y + S(4), right - sx - sp, lh, TRUE);
-    y += rh + gap;
-
-    // RESULTS
-    int sw = textW(g_secResults, g_fontHdr, S(2)) + sp;
-    MoveWindow(g_secResults, m, y + S(6), sw, hh, TRUE);
-    g_fields[3] = { m + sw + sp, y, right, y + rh };
-    int nw = textW(g_newOnly, g_font) + S(26);
-    int iw = textW(g_ignoreChip, g_font) + S(26);
-    int ww = textW(g_workspace, g_font) + S(26);
-    int dw = textW(g_dashboard, g_font) + S(26), bw = textW(g_bySite, g_font) + S(26);
-    MoveWindow(g_newOnly, right - nw, y, nw, rh, TRUE);
-    MoveWindow(g_ignoreChip, right - nw - sp - iw, y, iw, rh, TRUE);
-    MoveWindow(g_workspace, right - nw - sp - iw - sp - ww, y, ww, rh, TRUE);
-    MoveWindow(g_dashboard, right - nw - sp - iw - sp - ww - sp - dw, y, dw, rh, TRUE);
-    MoveWindow(g_bySite, right - nw - sp - iw - sp - ww - sp - dw - sp - bw, y, bw, rh, TRUE);
-    g_fields[3].right = right - nw - sp - iw - sp - ww - sp - dw - sp - bw - sp;
-    MoveWindow(g_filter, m + sw + sp + S(6), y + S(4),
-        g_fields[3].right - m - sw - sp - S(12), rh - S(8), TRUE);
-    y += rh + hg;
-
-    int bottom = ch - m - rh;
-    int listH = (bottom - gap) - y;
-    if (listH < S(60)) listH = S(60);
-    g_listCard = { m, y, right, y + listH };
-    MoveWindow(g_results, m + S(7), y + S(7), cw - m * 2 - S(14), listH - S(14), TRUE);
-    fitColumns();
-
-    const int left = flow({g_copy, g_save, g_editor, g_clear}, m, bottom, S(26));
-    int aw = textW(g_about, g_font) + S(26);
-    MoveWindow(g_about, right - aw, bottom, aw, rh, TRUE);
-    g_load.rect = { right - aw - S(16) - S(250), bottom, right - aw - S(16), bottom + rh };
-    if (g_load.rect.left < left + S(8)) g_load.rect = {};
+    /* status bar */
+    const int sb = S(36), sy = ch - sb;
+    g_statusBar = { 0, sy, cw, ch };
+    x = cw - S(10);
+    for (HWND h : {g_about, g_settingsButton, g_workspace, g_dashboard}) {
+        const int w = textW(h, g_fontUi) + S(22);
+        x -= w; MoveWindow(h, x, sy + S(5), w, rh, TRUE); x -= S(2);
+    }
+    g_load.rect = { x - S(10) - S(214), sy, x - S(10), ch };
+    g_dotRect = { m, sy + (sb - S(8)) / 2, m + S(8), sy + (sb - S(8)) / 2 + S(8) };
+    MoveWindow(g_status, m + S(16), sy + (sb - S(18)) / 2, std::max<int>(S(60), g_load.rect.left - S(12) - m - S(16)), S(18), TRUE);
     if (g_load.tip) {
         TTTOOLINFOW ti{sizeof(ti)}; ti.hwnd = g_main; ti.uId = 1; ti.rect = g_load.rect;
         SendMessageW(g_load.tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
     }
-    InvalidateRect(g_main, nullptr, FALSE);
 
+    /* results left, details right */
+    y = g_topBar.bottom + S(12);
+    g_panel = {};
+    int edge = right;
+    if (g_view != View::Start && isChecked(g_details)) {
+        const int w = std::clamp(cw * 3 / 10, S(290), S(372));
+        g_panel = { cw - w, g_topBar.bottom, cw, sy };
+        edge = cw - w - S(14);
+    }
+    g_listCard = { m, y, edge, sy - S(12) };
+    if (g_view != View::Start) {
+        std::vector<std::pair<HWND, int>> tools;
+        for (HWND h : {g_bySite, g_newOnly, g_ignoreChip}) if (h != g_bySite || !regex) tools.emplace_back(h, textW(h, g_fontUi) + S(22));
+        for (HWND h : {g_copy, g_save, g_editor, g_clear}) tools.emplace_back(h, textW(h, g_fontUi) + S(24));
+        tools.emplace_back(g_details, textW(g_details, g_fontUi) + S(22));
+        int all = 0; for (auto& t : tools) all += t.second + sp;
+        const bool oneRow = edge - m - all >= S(200);      /* else the filter gets its own row */
+        g_fields[F_FILTER] = { m, y, oneRow ? edge - all : edge, y + bh };
+        placeFilter();
+        int tx = oneRow ? edge - all + sp : m;
+        if (!oneRow) y += bh + sp;
+        for (auto& [h, w] : tools) {
+            if (tx > m && tx + w > edge) { tx = m; y += bh; }
+            const bool pill = isChip(h);
+            MoveWindow(h, tx, y + (pill ? (bh - rh) / 2 : 0), w, pill ? rh : bh, TRUE);
+            tx += w + sp;
+        }
+        y += bh + S(10);
+        g_listCard.top = y;
+        if (g_listCard.bottom < y + S(60)) g_listCard.bottom = y + S(60);
+        MoveWindow(g_results, m + S(1), y + S(8), edge - m - S(2), g_listCard.bottom - y - S(16), TRUE);
+        fitColumns();
+    }
+    layoutPanel();
+    InvalidateRect(g_main, nullptr, FALSE);
 }
 
 void fitColumns() {
     RECT lc; GetClientRect(g_results, &lc);
-    int encW = S(90), offW = S(115);
-    int srcW = std::clamp(g_srcWant + S(20), S(220), std::max(S(220), int(lc.right) * 2 / 5));
-    int valW = lc.right - encW - srcW - offW;
-    if (valW < S(160)) valW = S(160);
-    ListView_SetColumnWidth(g_results, 0, valW);
-    ListView_SetColumnWidth(g_results, 1, encW);
-    ListView_SetColumnWidth(g_results, 2, srcW);
-    ListView_SetColumnWidth(g_results, 3, offW);
+    const int encW = S(82), offW = S(124);
+    const int srcW = std::clamp(g_srcWant + S(16), S(140), std::max(S(140), int(lc.right) * 3 / 10));
+    const int valW = std::max(S(160), int(lc.right) - encW - srcW - offW);
+    const int w[4] = {valW, encW, srcW, offW};
+    for (int i = 0; i < 4; ++i) ListView_SetColumnWidth(g_results, i, w[i]);
+}
+
+/* the middle before the first scan, and the reason when the list has nothing to show */
+void drawMiddle(HDC dc) {
+    const UINT mid = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+    if (g_view == View::Empty) {
+        std::wstring t, u;
+        if (g_scanning && !g_catchName.empty()) { t = L"Waiting for " + widen(g_catchName); u = L"Start the program now. Stop ends the wait."; }
+        else if (g_scanning) { t = L"Scanning"; u = L"The results come when the scan is through."; }
+        else if (!g_lastResults.empty()) {
+            if (GetWindowTextLengthW(g_filter) > 0 && g_baseRows) { t = L"Nothing matches the filter"; u = std::to_wstring(g_baseRows) + L" results are waiting behind it."; }
+            else if (isChecked(g_newOnly)) { t = L"Nothing new"; u = L"Everything found was there in the previous scan too. Switch New only off to see it."; }
+            else { t = L"Everything is on the ignore list"; u = std::to_wstring(g_baseHidden) + L" results are hidden. Switch Ignore list off to see them."; }
+        }
+        else if (g_outcome == Outcome::Failed) { t = L"The scan did not work"; u = g_scanError.empty() ? L"The process could not be opened for reading." : widen(g_scanError); }
+        else if (g_outcome == Outcome::Stopped) { t = L"Stopped"; u = L"Nothing was found up to that point."; }
+        else { t = L"Nothing found"; u = isChecked(g_modeRegex) ? L"Try another pattern, more decoders or With children."
+                                                                 : L"Try With children, All instances or regex mode."; }
+        const int cy = (g_listCard.top + g_listCard.bottom) / 2;
+        RECT a{g_listCard.left + S(20), cy - S(34), g_listCard.right - S(20), cy}, b{a.left, cy + S(4), a.right, cy + S(60)};
+        inkText(dc, t.c_str(), a, g_fontBig, kText, mid | DT_END_ELLIPSIS);
+        inkText(dc, u.c_str(), b, g_fontBold, kText2, mid);
+        return;
+    }
+    if (g_view != View::Start) return;
+    const int w = std::min<int>(S(1060), g_statusBar.right - S(60)), x = (g_statusBar.right - w) / 2;
+    const int dropH = S(112), gap = S(16), cardH = S(134), hintH = S(40);
+    int y = g_topBar.bottom + std::max<int>(S(12), (g_statusBar.top - g_topBar.bottom - dropH - gap * 2 - cardH - hintH) / 2);
+    {
+        using namespace Gdiplus;
+        Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen pen(Color(255, 0x36, 0x36, 0x48), 2.0f * g_dpi / 96); pen.SetDashStyle(DashStyleDash);
+        GraphicsPath p; const float d = float(S(36)), fx = float(x), fy = float(y), fw = float(w), fh = float(dropH);
+        p.AddArc(fx, fy, d, d, 180, 90); p.AddArc(fx + fw - d, fy, d, d, 270, 90);
+        p.AddArc(fx + fw - d, fy + fh - d, d, d, 0, 90); p.AddArc(fx, fy + fh - d, d, d, 90, 90); p.CloseFigure();
+        g.DrawPath(&pen, &p);
+    }
+    inkText(dc, L"Drop files or folders anywhere", {x, y + S(26), x + w, y + S(58)}, g_fontBig, kText, mid);
+    inkText(dc, L"or choose a running process above. Nothing leaves this computer.", {x, y + S(64), x + w, y + S(90)}, g_fontBold, kText2, mid);
+    y += dropH + gap;
+    const wchar_t* cards[3][2] = {
+        {L"Pick a source", L"A running process, every instance of it, the programs it starts, a file, a folder or a memory dump."},
+        {L"Say what to find", L"URLs, or regex with ready patterns: e-mail, IPs, GUIDs, API keys, tokens, paths, downloads, and your own."},
+        {L"Work with the hits", L"Filter, group by site, copy one or all, open in your own browser, export, compare with the last scan."}};
+    const int one = (w - gap * 2) / 3;
+    for (int i = 0; i < 3; ++i) {
+        const int cx = x + i * (one + gap);
+        roundRect(dc, {cx, y, cx + one, y + cardH}, S(28), kCard, kBSub);
+        RECT n{cx + S(18), y + S(18), cx + S(46), y + S(46)};
+        roundRect(dc, n, S(28), kAccentMuted, kAccentMuted);
+        const wchar_t digit[2] = {wchar_t(L'1' + i), 0};
+        inkText(dc, digit, n, g_fontBold, kOnInk, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        inkText(dc, cards[i][0], {n.right + S(12), n.top, cx + one - S(12), n.bottom}, g_fontBold, kText, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        inkText(dc, cards[i][1], {n.left, n.bottom + S(12), cx + one - S(16), y + cardH - S(8)}, g_fontUi, kText2, DT_WORDBREAK | DT_NOPREFIX);
+    }
+    y += cardH + gap;
+    inkText(dc, L"A program that starts and is gone again? Switch on Catch on start, type its name, press Scan, then start it.",
+            {x, y, x + w, y + hintH}, g_fontUi, kText3, mid);
+}
+void drawMain(HDC dc, const RECT& all) {
+    fillRect(dc, all, kMain);
+    fillRect(dc, g_topBar, kBg);
+    fillRect(dc, {0, g_topBar.bottom - 1, all.right, g_topBar.bottom}, kBSub);
+    fillRect(dc, g_statusBar, kBar);
+    fillRect(dc, {0, g_statusBar.top, all.right, g_statusBar.top + 1}, kBSub);
+
+    const RECT& f = g_fields[F_SOURCE];
+    roundRect(dc, f, S(24), kBg2, GetFocus() == g_search || GetFocus() == g_source ? kBFoc : kBDef);
+    {
+        using namespace Gdiplus;        /* magnifier */
+        Graphics g(dc); g.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen pen(Color(255, 0x8E, 0x8E, 0xA8), 1.6f * g_dpi / 96);
+        const float k = g_dpi / 96.0f, x = f.left + 14 * k, y = (f.top + f.bottom) / 2 - 7 * k;
+        g.DrawEllipse(&pen, x, y, 9 * k, 9 * k); g.DrawLine(&pen, x + 8 * k, y + 8 * k, x + 13 * k, y + 13 * k);
+    }
+    RECT c; GetWindowRect(g_source, &c); MapWindowPoints(nullptr, g_main, (POINT*)&c, 2);
+    fillRect(dc, {c.left - S(9), f.top + S(10), c.left - S(8), f.bottom - S(10)}, kBDef);
+    roundRect(dc, g_segRect, S(20), kBar, kBDef);
+    if (isChecked(g_modeRegex)) roundRect(dc, g_fields[F_CUSTOM], S(18), kBg2, kBDef);
+    roundRect(dc, g_fields[F_LIVE], S(18), kBg2, kBSub);
+    for (const auto& l : g_labels)
+        inkText(dc, l.text.c_str(), l.at, l.text == L"s" ? g_fontUi : g_fontHdr, kText3, DT_SINGLELINE | DT_VCENTER, l.text == L"s" ? 0 : S(1));
+    for (const auto& r : g_seps) fillRect(dc, r, kBDef);
+
+    if (g_scanning) {
+        roundRect(dc, g_progressRect, S(3), kBSub, kBSub);
+        RECT p = g_progressRect; const int w = p.right - p.left;
+        if (!g_catchName.empty() || g_progress.planning) {      /* length unknown: a piece wanders along */
+            const int part = w / 6, at = int(GetTickCount64() / 4 % ULONGLONG(w + part)) - part;
+            p.left = std::max<int>(p.left, g_progressRect.left + at); p.right = std::min<int>(p.right, g_progressRect.left + at + part);
+        } else p.right = p.left + int(w * g_progress.percent() / 100.0);
+        if (p.right > p.left) roundRect(dc, p, S(3), g_scanGate.paused() ? kWarn : kAccent, g_scanGate.paused() ? kWarn : kAccent);
+    }
+
+    if (g_view != View::Start) {
+        const RECT& q = g_fields[F_FILTER];
+        roundRect(dc, q, S(20), kBg2, kBSub);
+        inkText(dc, g_countText.c_str(), {q.left, q.top, q.right - S(12), q.bottom}, g_fontUi, kText2, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        roundRect(dc, g_listCard, S(24), kCard, kBSub);
+    }
+    drawMiddle(dc);
+
+    if (!IsRectEmpty(&g_panel)) {
+        fillRect(dc, g_panel, kBg);
+        fillRect(dc, {g_panel.left, g_panel.top, g_panel.left + 1, g_panel.bottom}, kBSub);
+        inkText(dc, L"DETAILS", {g_panel.left + S(16), g_panel.top + S(10), g_panel.right, g_panel.top + S(34)}, g_fontHdr, kText3, DT_SINGLELINE | DT_VCENTER, S(1));
+        if (g_detail.has) wrapText(dc, g_valueRect.left, g_valueRect.top, g_valueRect.right - g_valueRect.left, detailValue(),
+                                   g_fontList, kText, S(19), 5, true);
+        else inkText(dc, L"Select a result to see where it was found, the text around it and decoded tokens.", g_valueRect, g_fontUi, kText3, DT_WORDBREAK);
+    }
+
+    const COLORREF dot = g_scanning ? kWarn : g_outcome == Outcome::Done ? kGood : g_outcome == Outcome::Failed ? kBad : kText3;
+    roundRect(dc, g_dotRect, S(8), dot, dot);
+    drawLoad(dc);
 }
 
 void applyFonts() {
-    for (HWND h : {g_search, g_source, g_refresh, g_file, g_settingsButton, g_srcInfo, g_modeUrl, g_modeRegex, g_urlHint,
-                   g_presetLabel, g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pPath, g_customLabel,
-                   g_custom, g_ascii, g_utf16, g_b64, g_hex, g_scan, g_pause, g_cancel, g_monitor,
-                   g_monitorInterval, g_status, g_filter,
-                   g_results, g_copy, g_save, g_editor, g_clear, g_about, g_crap, g_pDl, g_presets, g_newOnly,
-                   g_pagePrev, g_pageNext, g_pageLabel, g_workspace, g_dashboard})
-        setFont(h, g_font);
-    for (HWND h : {g_secSource, g_secFind, g_secDecode, g_secResults})
-        setFont(h, g_fontHdr);
+    EnumChildWindows(g_main, [](HWND h, LPARAM) -> BOOL { setFont(h, g_fontUi); return TRUE; }, 0);
+    setFont(g_search, g_fontBold); setFont(g_scan, g_fontBold); setFont(g_cancel, g_fontBold);
+    setFont(g_custom, g_fontList); setFont(g_results, g_fontList);
+    /* row height comes from an image list, the only way a report view takes one */
+    static HIMAGELIST rows = nullptr;
+    HIMAGELIST fresh = ImageList_Create(1, S(29), ILC_COLOR, 1, 1);
+    ListView_SetImageList(g_results, fresh, LVSIL_SMALL);
+    if (rows) ImageList_Destroy(rows);
+    rows = fresh;
+    SendMessageW(g_source, CB_SETITEMHEIGHT, 0, S(26));
 }
 
 void relayout(HWND hwnd) {
@@ -3215,7 +3902,7 @@ void startUpdateDownload() {
 
 /* the selected process as a full-memory minidump, written off the UI thread */
 void dumpSelected() {
-    const uint32_t pid = selectedPid();
+    const uint32_t pid = shownPid();
     if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Dump", MB_ICONINFORMATION); return; }
     if (pid == GetCurrentProcessId()) { MessageBoxW(g_main, L"StringRipper cannot dump itself.", L"Dump", MB_ICONINFORMATION); return; }
     if (g_dumpThread.joinable()) return;
@@ -3229,7 +3916,6 @@ void dumpSelected() {
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
     g_dumpPath = file;
-    EnableWindow(g_dump, FALSE); InvalidateRect(g_dump, nullptr, TRUE);
     SetWindowTextW(g_status, (L"Writing dump of " + name + L"...").c_str());
     g_dumpThread = std::thread([pid, path = g_dumpPath] {
         DWORD err = 0; BOOL ok = FALSE;
@@ -3329,7 +4015,7 @@ std::wstring loadTip() {
 }
 void drawLoad(HDC dc) {
     if (IsRectEmpty(&g_load.rect)) return;
-    HFONT of = (HFONT)SelectObject(dc, g_font);
+    HFONT of = (HFONT)SelectObject(dc, g_fontUi);
     SetBkMode(dc, TRANSPARENT);
     const int barW = S(34), barH = S(4);
     SIZE ls{}, vs{}; GetTextExtentPoint32W(dc, L"GPU", 3, &ls); GetTextExtentPoint32W(dc, L"100%", 4, &vs);
@@ -3338,16 +4024,16 @@ void drawLoad(HDC dc) {
     const int mid = (g_load.rect.top + g_load.rect.bottom) / 2;
     auto one = [&](const wchar_t* name, double v) {
         RECT r{ x, g_load.rect.top, x + ls.cx, g_load.rect.bottom };
-        inkText(dc, name, r, g_font, kText3, DT_SINGLELINE | DT_VCENTER);
+        inkText(dc, name, r, g_fontUi, kText3, DT_SINGLELINE | DT_VCENTER);
         RECT bar{ r.right + S(6), mid - barH / 2, r.right + S(6) + barW, mid - barH / 2 + barH };
-        roundRect(dc, bar, barH, kBg3, kBg3);
+        roundRect(dc, bar, barH, kBSub, kBSub);
         if (v > 0.5) {
             RECT fill = bar; fill.right = bar.left + std::max(barH, int(barW * std::min(v, 100.0) / 100.0));
             roundRect(dc, fill, barH, kAccent, kAccent);
         }
         wchar_t t[16]; _snwprintf_s(t, _TRUNCATE, L"%d%%", int(v + 0.5));
         RECT vr{ bar.right + S(6), g_load.rect.top, bar.right + S(6) + vs.cx, g_load.rect.bottom };
-        inkText(dc, v < 0 ? L"-" : t, vr, g_font, kText2, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        inkText(dc, v < 0 ? L"-" : t, vr, g_fontUi, kText2, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         x -= part + S(14);
     };
     if (g_load.gpu >= 0) one(L"GPU", g_load.gpu);
@@ -3356,7 +4042,7 @@ void drawLoad(HDC dc) {
 }
 
 void killSelected() {
-    const uint32_t pid = selectedPid();
+    const uint32_t pid = shownPid();
     if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Kill", MB_ICONINFORMATION); return; }
     if (pid == GetCurrentProcessId()) { MessageBoxW(g_main, L"That is StringRipper itself.", L"Kill", MB_ICONINFORMATION); return; }
     std::wstring name = widen(fxchain::ripBackend().processName(pid));
@@ -3387,6 +4073,48 @@ void killSelected() {
     SetWindowTextW(g_status, (L"Ended " + name + L" (pid " + std::to_wstring(pid) + L").").c_str());
 }
 
+/* what the short names mean, on hover */
+void chipTips(HWND main) {
+    HWND tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                               0, 0, 0, 0, main, nullptr, nullptr, nullptr);
+    SetWindowTheme(tip, L"DarkMode_Explorer", nullptr);
+    SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, S(380));
+    SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+    const std::pair<HWND, const wchar_t*> all[] = {
+        {g_search, L"Filters the running processes by name. With Catch on start: the name to wait for, * and ? allowed."},
+        {g_process, L"Info, memory dump and kill for the chosen process, and refresh of the list."},
+        {g_modeUrl, L"Finds http, https, ftp, ws, wss, rtsp, rtmp and udp links, grouped by host."},
+        {g_modeRegex, L"Ready patterns, your own regex and saved presets."},
+        {g_presets, L"Your saved patterns, and the editor for them."},
+        {g_allInst, L"Scan every running process with the same name."},
+        {g_tree, L"Also scan the processes it started, and theirs."},
+        {g_catch, L"Wait until a program with this name starts, then scan it again and again until it exits."},
+        {g_monitor, L"Scan again every few seconds. New only shows what was added since the scan before."},
+        {g_monitorInterval, L"Seconds between two scans, for Live and Catch on start."},
+        {g_ascii, L"Plain text: ASCII, ANSI and UTF-8."},
+        {g_utf16, L"Two-byte text, as Windows programs keep it."},
+        {g_b64, L"Text packed as Base64."},
+        {g_hex, L"Text written as hex digits."},
+        {g_esc, L"Text with \\/, \\u0026, %3A or &amp; in it, as in JSON and web pages."},
+        {g_inflate, L"Unpacks gzip and zlib streams and looks inside."},
+        {g_crap, L"Drops broken, cut off and placeholder links."},
+        {g_bySite, L"Puts all hosts of one registered domain into one group."},
+        {g_newOnly, L"Only what the previous complete scan did not have."},
+        {g_ignoreChip, L"Hides what is on your ignore list. Add hosts or values from a hit's menu."},
+        {g_copy, L"Copies the selected rows. Ctrl+C does the same."},
+        {g_editor, L"Opens the list as text in your editor."},
+        {g_clear, L"Throws the results away and goes back to the start page."},
+        {g_details, L"The panel on the right."},
+        {g_dashboard, L"Counts by pattern, source and encoding."},
+        {g_workspace, L"Saved sessions, scan jobs and favorites, and comparing two sessions."},
+    };
+    for (const auto& [h, text] : all) {
+        TTTOOLINFOW ti{sizeof(ti)};
+        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND; ti.hwnd = main; ti.uId = (UINT_PTR)h; ti.lpszText = (LPWSTR)text;
+        SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -3396,36 +4124,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_bgBrush = CreateSolidBrush(kBg);
         g_bg2Brush = CreateSolidBrush(kBg2);
 
-        g_secSource = mkSection(hwnd, L"SOURCE");
+        g_settings.load(settingsPath());
+        BufferedPaintInit();
+        darkMenus();
         g_search = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_SEARCH, nullptr, nullptr);
-        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Filter processes by name...");
+        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Process name");
         g_source = CreateWindowExW(0, L"COMBOBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
             0, 0, 0, 0, hwnd, (HMENU)ID_SOURCE, nullptr, nullptr);
         SetWindowTheme(g_source, L"DarkMode_CFD", nullptr);
-        g_refresh = mkPush(hwnd, L"Refresh", ID_REFRESH);
-        g_file = mkPush(hwnd, L"File...", ID_FILE);
-        g_settingsButton = mkPush(hwnd, L"Scan settings...", ID_SCAN_SETTINGS);
-        g_allInst = mkChip(hwnd, L"All instances", ID_ALL_INSTANCES);
-        g_tree = mkChip(hwnd, L"With children", ID_TREE);
-        g_catch = mkChip(hwnd, L"Catch on start", ID_CATCH);
-        for (HWND h : {g_allInst, g_tree, g_catch}) setChecked(h, false);
-        g_info = mkPush(hwnd, L"Info...", ID_INFO);
-        g_dump = mkPush(hwnd, L"Dump...", ID_DUMP);
-        g_kill = mkPush(hwnd, L"Kill...", ID_KILL);
-        g_srcInfo = mkStatic(hwnd, L"Drop files or folders on the window, or scan the selected process.");
-
-        g_secFind = mkSection(hwnd, L"WHAT TO FIND");
+        roundDrop(g_source, F_SOURCE);
+        g_file = mkPush(hwnd, L"File or folder", ID_FILE);
+        g_process = mkPush(hwnd, L"Process", ID_PROCESS);
         g_modeUrl = mkButton(hwnd, L"URLs", ID_MODE_URL, BS_OWNERDRAW | WS_GROUP);
         g_modeRegex = mkButton(hwnd, L"Regex", ID_MODE_REGEX, BS_OWNERDRAW);
         setChecked(g_modeUrl, true);
         setChecked(g_modeRegex, false);
-        g_urlHint = mkStatic(hwnd, L"Finds http, https, ftp, ws, wss, rtsp, rtmp and udp links, grouped by domain.");
-        g_crap = mkChip(hwnd, L"Crap filter", ID_CRAP);
-        setChecked(g_crap, true);
+        g_scan = mkPush(hwnd, L"Scan", ID_SCAN);
+        g_pause = mkPush(hwnd, L"Pause", ID_PAUSE);
+        g_cancel = mkPush(hwnd, L"Stop", ID_CANCEL);
 
-        g_presetLabel = mkStatic(hwnd, L"Preset:");
         g_pEmail = mkChip(hwnd, L"Email", ID_P_EMAIL);
         g_pIpv4 = mkChip(hwnd, L"IPv4", ID_P_IPV4);
         g_pIpv6 = mkChip(hwnd, L"IPv6", ID_P_IPV6);
@@ -3435,19 +4154,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_pPath = mkChip(hwnd, L"File path", ID_P_PATH);
         g_pDl = mkChip(hwnd, L"Download", ID_P_DL);
         for (HWND h : {g_pEmail, g_pIpv4, g_pIpv6, g_pGuid, g_pApi, g_pJwt, g_pPath, g_pDl}) setChecked(h, h == g_pEmail);
-        g_customLabel = mkStatic(hwnd, L"Custom:");
         g_custom = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_CUSTOM, nullptr, nullptr);
-        SendMessageW(g_custom, EM_SETCUEBANNER, TRUE, (LPARAM)L"your own regex (ECMAScript)...");
-        g_presets = mkPush(hwnd, L"Edit user presets...", ID_PRESETS);
-        g_presetPick = CreateWindowExW(0, L"COMBOBOX", L"",
-            WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
-            0, 0, 0, 0, hwnd, (HMENU)ID_PRESET_PICK, nullptr, nullptr);
-        SetWindowTheme(g_presetPick, L"DarkMode_CFD", nullptr);
-        SendMessageW(g_presetPick, WM_SETFONT, (WPARAM)g_font, FALSE);
-        roundDrop(g_presetPick, 4); roundDrop(g_source, 1);
+        SendMessageW(g_custom, EM_SETCUEBANNER, TRUE, (LPARAM)L"your own pattern, e.g. v(?<version>\\d+\\.\\d+)");
+        g_presets = mkPush(hwnd, L"My presets", ID_PRESETS);
 
-        g_secDecode = mkSection(hwnd, L"DECODE");
+        g_allInst = mkChip(hwnd, L"All instances", ID_ALL_INSTANCES);
+        g_tree = mkChip(hwnd, L"With children", ID_TREE);
+        g_catch = mkChip(hwnd, L"Catch on start", ID_CATCH);
+        for (HWND h : {g_allInst, g_tree, g_catch}) setChecked(h, false);
+        g_monitor = mkChip(hwnd, L"Live", ID_MONITOR);
+        g_monitorInterval = CreateWindowExW(0, L"EDIT", L"5", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+            ES_NUMBER | ES_RIGHT, 0, 0, 0, 0, hwnd, (HMENU)ID_MONITOR_INTERVAL, nullptr, nullptr);
+        SendMessageW(g_monitorInterval, EM_SETLIMITTEXT, 4, 0);
         g_ascii = mkChip(hwnd, L"ASCII", ID_ENC_ASCII);
         g_utf16 = mkChip(hwnd, L"UTF-16", ID_ENC_UTF16);
         g_b64 = mkChip(hwnd, L"Base64", ID_ENC_B64);
@@ -3456,28 +4175,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_inflate = mkChip(hwnd, L"gzip/zlib", ID_ENC_INFLATE);
         for (HWND h : {g_ascii, g_utf16, g_b64, g_hex, g_esc, g_inflate}) setChecked(h, true);
 
-        g_scan = mkPush(hwnd, L"Scan", ID_SCAN);
-        g_pause = mkPush(hwnd, L"Pause", ID_PAUSE);
-        g_cancel = mkPush(hwnd, L"Cancel", ID_CANCEL);
-        g_monitor = mkChip(hwnd, L"Live", ID_MONITOR);
-        g_monitorInterval = CreateWindowExW(0, L"EDIT", L"5", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-            ES_NUMBER | ES_CENTER | WS_BORDER, 0, 0, 0, 0, hwnd, (HMENU)ID_MONITOR_INTERVAL, nullptr, nullptr);
-        SendMessageW(g_monitorInterval, EM_SETLIMITTEXT, 4, 0);
-        EnableWindow(g_pause, FALSE); EnableWindow(g_cancel, FALSE);
-        g_status = mkStatic(hwnd, L"Ready.");
+        g_crap = mkChip(hwnd, L"Crap filter", ID_CRAP);
+        setChecked(g_crap, true);
 
-        g_secResults = mkSection(hwnd, L"RESULTS");
         g_filter = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_FILTER, nullptr, nullptr);
         SendMessageW(g_filter, EM_SETCUEBANNER, TRUE, (LPARAM)L"Filter results...");
+        g_bySite = mkChip(hwnd, L"By site", ID_BY_SITE);
         g_newOnly = mkChip(hwnd, L"New only", ID_NEW_ONLY);
         g_ignoreChip = mkChip(hwnd, L"Ignore list", ID_IGNORE);
-        g_bySite = mkChip(hwnd, L"By site", ID_BY_SITE);
         setChecked(g_bySite, false);
         setChecked(g_ignoreChip, true);
-        g_workspace = mkPush(hwnd, L"Workspace...", ID_WORKSPACE);
-        g_dashboard = mkPush(hwnd, L"Dashboard", ID_DASHBOARD);
         setChecked(g_newOnly, false); EnableWindow(g_newOnly, FALSE);
+        g_copy = mkPush(hwnd, L"Copy", ID_COPY);
+        g_save = mkPush(hwnd, L"Export...", ID_SAVE);
+        g_editor = mkPush(hwnd, L"To editor", ID_EDITOR);
+        g_clear = mkPush(hwnd, L"Clear", ID_CLEAR);
+        g_details = mkChip(hwnd, L"Details", ID_DETAILS);
+        setChecked(g_details, g_settings.details);
         g_results = CreateWindowExW(0, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
             0, 0, 0, 0, hwnd, (HMENU)ID_RESULTS, nullptr, nullptr);
@@ -3488,20 +4203,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ListView_SetTextColor(g_results, kText);
         LVCOLUMNW col{};
         col.mask = LVCF_TEXT | LVCF_WIDTH;
-        col.cx = 520; col.pszText = (LPWSTR)L"Value"; ListView_InsertColumn(g_results, 0, &col);
-        col.cx = 90;  col.pszText = (LPWSTR)L"Encoding"; ListView_InsertColumn(g_results, 1, &col);
-        col.cx = 220; col.pszText = (LPWSTR)L"Source"; ListView_InsertColumn(g_results, 2, &col);
-        col.cx = 115; col.pszText = (LPWSTR)L"Offset"; ListView_InsertColumn(g_results, 3, &col);
+        col.cx = 520; col.pszText = (LPWSTR)L"VALUE"; ListView_InsertColumn(g_results, 0, &col);
+        col.cx = 90;  col.pszText = (LPWSTR)L"FOUND AS"; ListView_InsertColumn(g_results, 1, &col);
+        col.cx = 220; col.pszText = (LPWSTR)L"WHERE"; ListView_InsertColumn(g_results, 2, &col);
+        col.cx = 115; col.pszText = (LPWSTR)L"ADDRESS"; ListView_InsertColumn(g_results, 3, &col);
 
-        g_copy = mkPush(hwnd, L"Copy selected", ID_COPY);
-        g_save = mkPush(hwnd, L"Export...", ID_SAVE);
-        g_editor = mkPush(hwnd, L"Send to editor", ID_EDITOR);
-        g_clear = mkPush(hwnd, L"Clear", ID_CLEAR);
-        g_pagePrev = mkPush(hwnd, L"Previous", ID_PAGE_PREV);
-        g_pageNext = mkPush(hwnd, L"Next", ID_PAGE_NEXT);
-        g_pageLabel = mkStatic(hwnd, L"1 / 1");
-        for (HWND h : {g_pagePrev, g_pageNext, g_pageLabel}) ShowWindow(h, SW_HIDE);   // one list now, no pages
+        g_dClose = mkPush(hwnd, L"\u2715", ID_D_CLOSE);
+        g_dCopy = mkPush(hwnd, L"Copy URL", ID_D_COPY);
+        g_dOpen = mkPush(hwnd, L"Open in", ID_D_OPEN);
+        g_dInspect = mkPush(hwnd, L"Inspect bytes", ID_D_INSPECT);
+        g_dIgnore = mkPush(hwnd, L"Ignore", ID_D_IGNORE);
+        WNDCLASSEXW bc{sizeof(bc)}; bc.lpfnWndProc = DetailBodyProc; bc.hInstance = GetModuleHandleW(nullptr);
+        bc.hCursor = LoadCursor(nullptr, IDC_ARROW); bc.lpszClassName = L"StringRipperDetailBody";
+        RegisterClassExW(&bc);
+        g_dBody = CreateWindowExW(0, bc.lpszClassName, L"", WS_CHILD | WS_VSCROLL, 0, 0, 0, 0, hwnd, nullptr, bc.hInstance, nullptr);
+        SetWindowTheme(g_dBody, L"DarkMode_Explorer", nullptr);
+
+        g_status = mkStatic(hwnd, L"Ready.", SS_ENDELLIPSIS | SS_NOPREFIX);
+        g_dashboard = mkPush(hwnd, L"Dashboard", ID_DASHBOARD);
+        g_workspace = mkPush(hwnd, L"Workspace", ID_WORKSPACE);
+        g_settingsButton = mkPush(hwnd, L"Settings", ID_SCAN_SETTINGS);
         g_about = mkPush(hwnd, L"About", ID_ABOUT);
+        chipTips(hwnd);
         enableResultActions(false);
 
         applyFonts();
@@ -3520,8 +4243,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         MONITORINFO mi{ sizeof(mi) };
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
-        int ww = std::min<int>(S(1000), mi.rcWork.right - mi.rcWork.left);
-        int wh = std::min<int>(S(760), mi.rcWork.bottom - mi.rcWork.top);
+        int ww = std::min<int>(S(1240), mi.rcWork.right - mi.rcWork.left);
+        int wh = std::min<int>(S(820), mi.rcWork.bottom - mi.rcWork.top);
         SetWindowPos(hwnd, nullptr, mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2,
                      mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2, ww, wh, SWP_NOZORDER);
 
@@ -3564,13 +4287,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_PROGRESS) {
             wchar_t s[128];
-            if (g_cancelFlag) wcscpy_s(s, L"Cancelling...");
+            if (g_cancelFlag) wcscpy_s(s, L"Stopping...");
             else if (g_scanGate.paused()) wcscpy_s(s, L"Paused");
             else if (!g_catchName.empty() && g_catchCaught)
                 _snwprintf_s(s, _TRUNCATE, L"Caught %zu, pass %zu, %zu results. Scanning while it runs...",
-                             g_catchCaught.load(), g_catchPasses.load(), ur::countFindings(g_lastResults));
+                             g_catchCaught.load(), g_catchPasses.load(), g_baseRows);
             else if (!g_catchName.empty())
-                _snwprintf_s(s, _TRUNCATE, L"Waiting for %s to start... Cancel stops.", widen(g_catchName).c_str());
+                _snwprintf_s(s, _TRUNCATE, L"Waiting for %s to start...", widen(g_catchName).c_str());
             else if (g_progress.planning) wcscpy_s(s, L"Preparing scan...");
             else _snwprintf_s(s, _TRUNCATE, L"%s %.2f%%  (%.2f / %.2f MiB)%s",
                 g_progress.merging ? L"Finalizing..." : L"Scanning...",
@@ -3578,12 +4301,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_progress.total.load() / 1048576.0,
                 g_progress.skipped.load() ? L"  (unreadable bytes skipped)" : L"");
             SetWindowTextW(g_status, s);
+            InvalidateRect(hwnd, &g_progressRect, FALSE);
+        } else if (wp == TIMER_TYPED) {
+            KillTimer(hwnd, TIMER_TYPED);
+            syncProcs();
         } else if (wp == TIMER_PROCS) {
             autoRefreshProcs();
         } else if (wp == TIMER_LOAD) {
             if (IsIconic(hwnd)) return 0;
             sampleLoad();
-            if (!IsRectEmpty(&g_load.rect)) InvalidateRect(hwnd, &g_load.rect, TRUE);
+            if (!IsRectEmpty(&g_load.rect)) InvalidateRect(hwnd, &g_load.rect, FALSE);
         } else if (wp == TIMER_MONITOR) {
             KillTimer(hwnd, TIMER_MONITOR);
             if (isChecked(g_monitor) && !g_scanning) doScan();
@@ -3591,8 +4318,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = S(820);
-        mmi->ptMinTrackSize.y = S(600);
+        mmi->ptMinTrackSize.x = S(960);
+        mmi->ptMinTrackSize.y = S(620);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -3607,11 +4334,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         HWND ctl = (HWND)lp;
-        SetTextColor(dc, (ctl == g_secSource || ctl == g_secFind || ctl == g_secDecode ||
-                          ctl == g_secResults || ctl == g_srcInfo || ctl == g_urlHint)
-                         ? kText3 : kText);
-        SetBkColor(dc, kBg);
-        return (LRESULT)g_bgBrush;
+        SetTextColor(dc, kText);
+        SetBkColor(dc, behind(ctl)); SetDCBrushColor(dc, behind(ctl));
+        return (LRESULT)GetStockObject(DC_BRUSH);
     }
     case WM_CTLCOLORBTN: {
         HDC dc = (HDC)wp;
@@ -3629,56 +4354,61 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
         auto* d = (const DRAWITEMSTRUCT*)lp;
         if (d->CtlType == ODT_COMBOBOX) drawCombo(d);
-        else if (d->CtlType == ODT_STATIC) drawSection(d);
         else if (isMode(d->hwndItem)) drawMode(d);
         else if (isChip(d->hwndItem)) drawChip(d);
         else drawPush(d);
         return TRUE;
     }
     case WM_MEASUREITEM:
-        ((MEASUREITEMSTRUCT*)lp)->itemHeight = S(22);
+        ((MEASUREITEMSTRUCT*)lp)->itemHeight = S(26);
         return TRUE;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(hwnd, &ps);
-        roundRect(dc, g_segRect, S(20), kBg, kBSub);
-        for (int i = 0; i < 5; ++i) {
-            if ((i == 2 && !IsWindowVisible(g_custom)) || (i == 4 && !IsWindowVisible(g_presetPick))) continue;
-            roundRect(dc, g_fields[i], S(20), kBg2, kBSub);
-        }
-        roundRect(dc, g_listCard, S(26), kCard, kBSub);
-        drawLoad(dc);
+        HDC paint = BeginPaint(hwnd, &ps), dc = paint;
+        RECT rc; GetClientRect(hwnd, &rc);
+        HPAINTBUFFER buf = BeginBufferedPaint(paint, &ps.rcPaint, BPBF_COMPATIBLEBITMAP, nullptr, &dc);
+        if (!buf) dc = paint;
+        drawMain(dc, rc);
+        if (buf) EndBufferedPaint(buf, TRUE);
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_ERASEBKGND: {
-        RECT rc; GetClientRect(hwnd, &rc);
-        FillRect((HDC)wp, &rc, g_bgBrush);
-        return 1;
-    }
+    case WM_ERASEBKGND: return 1;      /* WM_PAINT covers it all, buffered */
     case WM_COMMAND:
         if ((HIWORD(wp) == CBN_DROPDOWN || HIWORD(wp) == CBN_CLOSEUP || HIWORD(wp) == CBN_SELCHANGE) &&
-            ((HWND)lp == g_source || (HWND)lp == g_presetPick)) InvalidateRect((HWND)lp, nullptr, FALSE);    /* chevron, text */
+            (HWND)lp == g_source) sourceChanged();    /* chevron, text */
         switch (LOWORD(wp)) {
-        case ID_SEARCH: if (HIWORD(wp) == EN_CHANGE) { if (g_procsStale) syncProcs(); applyProcFilter(); } break;
+        case ID_SEARCH:
+            if (HIWORD(wp) == EN_CHANGE) {
+                if (GetWindowTextLengthW(g_search) > 0) {
+                    g_chosenPaths.clear();
+                    if (g_procsStale) SetTimer(hwnd, TIMER_TYPED, 600, nullptr);    /* a fresh list costs up to a second: not between two keys */
+                }
+                applyProcFilter();
+            }
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(hwnd, &g_fields[F_SOURCE], FALSE);
+            break;
         case ID_FILTER: if (HIWORD(wp) == EN_CHANGE && !g_filterQuiet) applyResultFilter(false); break;
         case ID_REFRESH: refreshProcesses(); break;
         case ID_FILE: pickFile(); break;
         case ID_SCAN_SETTINGS: showScanSettings(); break;
-        case ID_PRESETS: showPresetEditor(); break;
+        case ID_PRESETS: showPresetMenu(); break;
+        case ID_PROCESS: showProcessMenu(); break;
+        case ID_DETAILS: case ID_D_CLOSE:
+            setChecked(g_details, !isChecked(g_details));
+            g_settings.details = isChecked(g_details); g_settings.save(settingsPath());
+            relayout(hwnd);
+            break;
+        case ID_D_COPY: case ID_D_OPEN: case ID_D_INSPECT: case ID_D_IGNORE: detailAction(LOWORD(wp)); break;
         case ID_WORKSPACE: showWorkspace(); break;
         case ID_DASHBOARD: showDashboard(); break;
         case ID_MODE_URL: case ID_MODE_REGEX: switchMode(LOWORD(wp) == ID_MODE_REGEX); break;
-        case ID_PRESET_PICK:
-            if (HIWORD(wp) == CBN_SELCHANGE) {
-                int sel = (int)SendMessageW(g_presetPick, CB_GETCURSEL, 0, 0);
-                if (sel > 0 && sel <= (int)g_userPresets.size()) applyUserPreset(g_userPresets[sel - 1]);
-            }
-            break;
         case ID_DUMP: dumpSelected(); break;
         case ID_KILL: killSelected(); break;
-        case ID_SCAN: doScan(); break;
+        /* Scan and Pause/Stop share a place: the second half of a double click is not meant for the newcomer */
+        case ID_SCAN: if (!lp || GetTickCount64() - g_swapAt > GetDoubleClickTime()) doScan(); break;
         case ID_PAUSE:
+            if (!g_scanning || GetTickCount64() - g_swapAt <= GetDoubleClickTime()) break;
             g_scanGate.setPaused(!g_scanGate.paused());
             SetWindowTextW(g_pause, g_scanGate.paused() ? L"Resume" : L"Pause");
             break;
@@ -3686,7 +4416,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setChecked(g_monitor, !isChecked(g_monitor));
             if (!isChecked(g_monitor)) KillTimer(hwnd, TIMER_MONITOR);
             break;
-        case ID_CANCEL: g_cancelFlag = true; g_scanGate.setPaused(false); SetWindowTextW(g_status, L"Cancelling..."); break;
+        case ID_CANCEL:
+            if (!g_scanning || GetTickCount64() - g_swapAt <= GetDoubleClickTime()) break;
+            g_cancelFlag = true; g_scanGate.setPaused(false); SetWindowTextW(g_status, L"Stopping...");
+            break;
         case ID_COPY: copySelected(); break;
         case ID_SAVE: saveAsTxt(); break;
         case ID_EDITOR: sendToEditor(); break;
@@ -3696,7 +4429,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setChecked(g_newOnly, !isChecked(g_newOnly)); applyResultFilter(); break;
         case ID_ALL_INSTANCES: setChecked(g_allInst, !isChecked(g_allInst)); break;
         case ID_TREE: setChecked(g_tree, !isChecked(g_tree)); break;
-        case ID_CATCH: setChecked(g_catch, !isChecked(g_catch)); updateSourceHint(); break;
+        case ID_CATCH: setChecked(g_catch, !isChecked(g_catch)); sourceChanged(); break;
         case ID_BY_SITE: setChecked(g_bySite, !isChecked(g_bySite)); applyResultFilter(); break;
         case ID_INFO: showProcInfo(); break;
         case ID_IGNORE: setChecked(g_ignoreChip, !isChecked(g_ignoreChip)); applyResultFilter(); break;
@@ -3706,24 +4439,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_P_GUID: case ID_P_APIKEY: case ID_P_PATH: case ID_P_DL: case ID_CRAP: {
             HWND c = (HWND)lp;
             setChecked(c, !isChecked(c));
-            if (!g_applyingPreset) g_activePreset.clear();
+            if (!g_applyingPreset && !g_activePreset.empty()) { g_activePreset.clear(); fillPresetPick(); }
             break;
         }
         case ID_CUSTOM:
             if (HIWORD(wp) == EN_CHANGE) {
-                if (!g_applyingPreset) { g_activePreset.clear(); SendMessageW(g_presetPick, CB_SETCURSEL, 0, 0); }
+                if (!g_applyingPreset) { g_activePreset.clear(); fillPresetPick(); }
                 if (GetWindowTextLengthW(g_custom) > 0) setRegexMode();
             }
             break;
         case ID_SOURCE:
             if (HIWORD(wp) == CBN_DROPDOWN) syncProcs();
-            if (HIWORD(wp) == CBN_SELCHANGE) {
-                g_chosenPaths.clear();
-                int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
-                if (sel >= 0 && sel < (int)g_procsView.size())
-                    SetWindowTextW(g_srcInfo, (L"Scanning process: " + widen(g_procsView[sel].name) +
-                        L"   (or pick a file)").c_str());
-            }
+            /* SELENDOK too: picking the entry that was chosen already is no change, but drops the files */
+            if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_SELENDOK) { g_chosenPaths.clear(); sourceChanged(); }
             break;
         }
         return 0;
@@ -3758,12 +4486,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, 1, (L"Copy all (" + std::to_wstring(g_viewResults[group].items.size()) + L")").c_str());
                 POINT p; GetCursorPos(&p);
-                const std::string host = g_viewResults[group].name;
+                const std::string name = g_viewResults[group].name;
                 const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_main, nullptr);
                 DestroyMenu(menu);
-                if (chosen == 1)        /* a live rescan may have moved the groups while the menu was open */
-                    for (int i = 0; i < (int)g_viewResults.size(); ++i)
-                        if (g_viewResults[i].name == host) { copyGroup(i); break; }
+                if (chosen == 1) copyGroupNamed(name);
                 return 0;
             }
         }
@@ -3773,6 +4499,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (hdr->code == NM_DBLCLK) showFindingDetails(*f);
                 else showFindingMenu(*f);
             }
+            return 0;
+        }
+        if (hdr->idFrom == ID_RESULTS && (hdr->code == LVN_ITEMCHANGED || hdr->code == LVN_ODSTATECHANGED)) {
+            if (!g_detailPosted) g_detailPosted = PostMessageW(hwnd, WM_APP_DETAIL, 0, 0) != 0;
             return 0;
         }
         if (hdr->idFrom == ID_RESULTS && hdr->code == LVN_GETDISPINFOW) {
@@ -3799,6 +4529,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return CDRF_DODEFAULT;
     }
+    case WM_APP_DETAIL:
+        g_detailPosted = false;
+        updateDetail();
+        return 0;
     case WM_APP_DONE:
         onDone((std::vector<ur::Group>*)lp);
         return 0;
@@ -3813,7 +4547,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_DUMP_DONE: {
         if (g_dumpThread.joinable()) g_dumpThread.join();
-        EnableWindow(g_dump, !g_scanning); InvalidateRect(g_dump, nullptr, TRUE);
         if (wp) {
             std::error_code ec;
             const auto mb = std::filesystem::file_size(g_dumpPath, ec) / (1024 * 1024);
@@ -3833,13 +4566,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_update.changelog.empty()) msg += widen(g_update.changelog) + L"\r\n\r\n";
         if (manualOnly) {
             msg += L"Open the download page?";
-            if (MessageBoxW(hwnd, msg.c_str(), L"Update available", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+            if (MessageBoxW(g_ss ? g_ss : hwnd, msg.c_str(), L"Update available", MB_YESNO | MB_ICONINFORMATION) == IDYES)
                 ShellExecuteW(hwnd, L"open", g_update.notes.empty() ? kReleasesPageUrl
                               : widen(g_update.notes).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
         msg += L"Yes: update now.   No: later.   Cancel: skip this version.";
-        int r = MessageBoxW(hwnd, msg.c_str(), L"Update available", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        int r = MessageBoxW(g_ss ? g_ss : hwnd, msg.c_str(), L"Update available", MB_YESNOCANCEL | MB_ICONINFORMATION);
         if (r == IDYES) {
             SetWindowTextW(g_status, L"Downloading update...");
             startUpdateDownload();
@@ -3855,7 +4588,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_UPDATE_UPTODATE:
-        MessageBoxW(hwnd, L"You are on the latest version.", L"StringRipper", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_ss ? g_ss : hwnd, L"You are on the latest version.", L"StringRipper", MB_OK | MB_ICONINFORMATION);
         return 0;
     case WM_APP_UPDATE_DONE: {
         if (wp == 1) {
@@ -3872,14 +4605,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 std::wstring m = L"Could not install the update: " + widen(err) +
                     L"\r\n\r\nOpen the download page instead?";
                 SetWindowTextW(g_status, L"Update could not be installed");
-                if (MessageBoxW(hwnd, m.c_str(), L"Update", MB_YESNO | MB_ICONWARNING) == IDYES)
+                if (MessageBoxW(g_ss ? g_ss : hwnd, m.c_str(), L"Update", MB_YESNO | MB_ICONWARNING) == IDYES)
                     ShellExecuteW(hwnd, L"open", kReleasesPageUrl, nullptr, nullptr, SW_SHOWNORMAL);
             }
         } else {
             wchar_t* m = (wchar_t*)lp;
             SetWindowTextW(g_status, L"Update check failed");
             if (g_updateManual)
-                MessageBoxW(hwnd, m ? m : L"Update failed.", L"Update", MB_OK | MB_ICONWARNING);
+                MessageBoxW(g_ss ? g_ss : hwnd, m ? m : L"Update failed.", L"Update", MB_OK | MB_ICONWARNING);
             free(m);
         }
         return 0;
@@ -3907,6 +4640,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, TIMER_PROCS);
         KillTimer(hwnd, TIMER_MONITOR);
         KillTimer(hwnd, TIMER_LOAD);
+        BufferedPaintUnInit();
         if (g_load.worker.joinable()) { SetEvent(g_load.stop); g_load.worker.join(); }
         PostQuitMessage(0);
         return 0;
@@ -3916,6 +4650,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int runGui(HINSTANCE hInst) {
     OleInitialize(nullptr);
+    Gdiplus::GdiplusStartupInput gdip; ULONG_PTR gdipToken = 0;
+    Gdiplus::GdiplusStartup(&gdipToken, &gdip, nullptr);
     LoadLibraryW(L"Msftedit.dll");
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -3934,7 +4670,7 @@ int runGui(HINSTANCE hInst) {
     std::wstring title = L"StringRipper " STRINGRIPPER_VERSION L" by Akustikrausch";
     if (g_elevated) title += L"   [admin]";
     g_main = CreateWindowExW(0, wc.lpszClassName, title.c_str(),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 760,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1240, 820,
         nullptr, nullptr, hInst, nullptr);
     if (!g_main) return 1;
     ShowWindow(g_main, SW_SHOW);
@@ -3944,6 +4680,10 @@ int runGui(HINSTANCE hInst) {
        the user has answered the first-run consent, check GitHub in the
        background. Presets and workspace are never touched by an update. */
     loadIgnoreRules();
+    ur::poolSetup().threads = g_settings.workers;
+    ur::poolSetup().enter = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
+    if (g_statusFull.empty() && !g_scanning)
+        SetWindowTextW(g_status, (L"Ready. " + std::to_wstring(ur::chooseThreads(0)) + L" scan workers, below normal priority.").c_str());
     ur::cleanupSelfReplace();
     g_updatePrefs.load(updatePrefsPath());
     if (!g_updatePrefs.asked) {
@@ -3962,13 +4702,26 @@ int runGui(HINSTANCE hInst) {
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE) {    /* Esc closes what has nothing to save */
             HWND root = GetAncestor(m.hwnd, GA_ROOT);
-            if (root && (root == g_inspector || root == g_dashboardWindow || root == g_ws || root == g_text)) { PostMessageW(root, WM_CLOSE, 0, 0); continue; }
+            if (root && root != g_main && (root == g_inspector || root == g_dashboardWindow || root == g_ws || root == g_text)) { PostMessageW(root, WM_CLOSE, 0, 0); continue; }
+        }
+        if (m.message == WM_KEYDOWN && IsWindowEnabled(g_main)) {
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0;
+            if (m.wParam == VK_RETURN && (m.hwnd == g_search || m.hwnd == g_custom)) {
+                if (m.hwnd == g_search && !selectedPid()) syncProcs();      /* typed and Enter before the list caught up */
+                if (!g_scanning) doScan();
+                continue;
+            }
+            if (ctrl && m.wParam == 'F' && GetAncestor(m.hwnd, GA_ROOT) == g_main && g_view != View::Start) {
+                SetFocus(g_filter); SendMessageW(g_filter, EM_SETSEL, 0, -1); continue;
+            }
+            if (ctrl && m.wParam == 'C' && m.hwnd == g_results) { copySelected(); continue; }
         }
         if (g_pe && IsDialogMessageW(g_pe, &m)) continue;
         if (IsDialogMessageW(g_main, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    Gdiplus::GdiplusShutdown(gdipToken);
     return 0;
 }
 

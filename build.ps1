@@ -13,6 +13,7 @@ $fx = if ($env:FXCHAINPLAYER_DIR) { $env:FXCHAINPLAYER_DIR } else { Join-Path $r
 $fxsrc = Join-Path $fx "src"
 $rb = Join-Path $fxsrc "audio\rip_backend_win32.cpp"
 $sqlite = Join-Path $fx "third_party\sqlite\sqlite3.c"
+$pcre = Join-Path $root "third_party\pcre2\pcre2_all.c"
 if (-not (Test-Path $rb)) {
     throw "FXChainPlayer source not found at '$fxsrc'. Set FXCHAINPLAYER_DIR to your FXChainPlayer checkout."
 }
@@ -42,7 +43,7 @@ Copy-Item (Join-Path $srcdir "StringRipper.ico") (Join-Path $tmp "StringRipper.i
 Copy-Item (Join-Path $srcdir "version.h") (Join-Path $tmp "version.h") -Force
 $rctmp = Join-Path $tmp "StringRipper.rc"
 $rcc = "rc /nologo /I `"$srcdir`" /fo `"$res`" `"$rctmp`""
-$cl = "cl /nologo /std:c++20 /EHsc /O2 /Gy /GL /MT /W3 /DUNICODE /D_UNICODE /DSTRINGRIPPER_BUILD=$build /I `"$fxsrc`" /I `"$(Join-Path $fx 'third_party\sqlite')`" `"$src`" `"$store`" `"$rb`" `"$sqlite`" `"$res`" /Fe:`"$out`" /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /MANIFEST:EMBED"
+$cl = "cl /nologo /std:c++20 /EHsc /O2 /Gy /GL /MT /W3 /DUNICODE /D_UNICODE /DSTRINGRIPPER_BUILD=$build /I `"$fxsrc`" /I `"$(Join-Path $fx 'third_party\sqlite')`" `"$src`" `"$store`" `"$rb`" `"$sqlite`" `"$pcre`" `"$res`" /Fe:`"$out`" /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /MANIFEST:EMBED"
 # cd into a local temp dir so object files do not need a UNC-unfriendly /Fo.
 cmd /c "call `"$vcvars`" >nul 2>&1 && cd /d `"$tmp`" && $rcc && $cl"
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }

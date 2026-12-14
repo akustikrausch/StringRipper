@@ -36,10 +36,17 @@ struct DriverLimits {
     uint64_t    rangeStart = 0, rangeEnd = 0; // end is exclusive; zero means unbounded
 };
 
-inline unsigned chooseThreads(unsigned req) {
-    if (req) return req;
-    unsigned hw = std::thread::hardware_concurrency();
+/* for every pool of this process: worker count (0 = automatic) and what a worker does first */
+struct PoolSetup { std::atomic<unsigned> threads{0}; void (*enter)() = nullptr; };
+inline PoolSetup& poolSetup() { static PoolSetup s; return s; }
+
+inline unsigned autoThreads() {
+    const unsigned hw = std::thread::hardware_concurrency();
     return std::min(16u, hw > 3 ? hw - 2 : 1u);
+}
+inline unsigned chooseThreads(unsigned req) {
+    if (!req) req = poolSetup().threads;
+    return req ? std::min(64u, req) : autoThreads();
 }
 
 struct ScanProgress {
@@ -121,6 +128,7 @@ private:
     }
 
     void worker(unsigned idx) {
+        if (auto enter = poolSetup().enter) enter();
         for (;;) {
             Task task;
             {

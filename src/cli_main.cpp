@@ -26,13 +26,14 @@ static void usage() {
         "  stringripper --file PATH ...\n"
         "  stringripper --folder PATH ...\n\n"
         "Options:\n"
-        "  --regex PAT      regex mode with a custom ECMAScript pattern\n"
+        "  --regex PAT      regex mode with a custom pattern (ECMAScript syntax, matched by PCRE2)\n"
         "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,jwt,filepath,fileurl\n"
         "  --scheme LIST    URL mode: only these schemes (e.g. http,https)\n"
         "  --icase          case-insensitive matching\n"
         "  --no-crap        URL mode: keep placeholder/namespace hosts too\n"
         "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped --no-inflate   turn off a decoder\n"
         "  --ignore RULE    hide a host (and its subdomains), a *glob* or =exact value; repeatable\n"
+        "  --threads N      scan workers, 1 to 64 (default: cores minus two, at most 16)\n"
         "  --out FILE       write results to FILE\n\n"
         "  --format TYPE    txt (default), csv, json or sqlite\n"
         "  --include GLOBS  include file patterns (comma-separated)\n"
@@ -112,6 +113,7 @@ int main(int argc, char** argv) {
     catch (const ur::RegexError& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
 
     bool denied = false;
+    ur::poolSetup().threads = cli.threads;
     auto groups = ur::scanPaths(*det, inputs, &denied, nullptr, {}, selection);
     ur::resolveDownloadHosts(groups);
     if (!ignore.empty()) groups = ur::filterIgnored(groups, ur::IgnoreRules::parse(ignore));

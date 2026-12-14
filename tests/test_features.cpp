@@ -140,6 +140,15 @@ int main(int argc, char** argv) {
     catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
     {
+        CHECK(ur::openableUrl("https://example.com/a?b=1") && ur::openableUrl("HTTP://x.org") && ur::openableUrl("ftp://x.org/f"));
+        CHECK(!ur::openableUrl("rtmp://host/app") && !ur::openableUrl("user@example.com") && !ur::openableUrl("file:///c:/x"));
+        CHECK(!ur::openableUrl("https://x.org/a b") && !ur::openableUrl("https://x.org/\"q") && !ur::openableUrl("https://x.org/\x01"));
+        CHECK(ur::quoteArg("https://x.org/a") == "\"https://x.org/a\"");
+        CHECK(ur::quoteArg("C:\\dir\\") == "\"C:\\dir\\\\\"");
+        CHECK(ur::quoteArg("a\\\"b") == "\"a\\\\\\\"b\"");
+        CHECK(ur::quoteArg("G:\\Tools\\My Browser\\b.exe") == "\"G:\\Tools\\My Browser\\b.exe\"");
+    }
+    {
         auto r = ur::IgnoreRules::parse({"  Microsoft.com ", "# note", "", "*TELEMETRY*", "=https://x.example.com/a"});
         CHECK(r.hidesGroup("login.microsoft.com") && r.hidesGroup("microsoft.com"));
         CHECK(!r.hidesGroup("notmicrosoft.com") && !r.hidesGroup("microsoft.com.evil.net"));
@@ -161,13 +170,13 @@ int main(int argc, char** argv) {
         // partial download paths borrow scheme+host from a full URL of the same source
         auto hit = [](std::string v, std::string src) { ur::Finding f{}; f.value = v; f.source = src; f.group = "Download URL"; return f; };
         ur::Group dl{"Download URL", {
-            hit("https://g1.ikmultimedia.com/plugins/AmpliTube5/AmpliTube_5_10_8.zip", "pm.exe [heap]"),
+            hit("https://dl.rippertest.net/plugins/Synth5/Synth_5_10_8.zip", "pm.exe [heap]"),
             hit("https://cdn.other.com/misc/tool.exe", "pm.exe [heap]"),
-            hit("/plugins/AmpliTube5/AmpliTube_5_10_9.zip", "pm.exe [xul.dll .rdata]"),
-            hit("plugins/TONEX/TONEX_1_2.zip", "pm.exe [private]"),
-            hit("g1.ikmultimedia.com/plugins/x.dmg", "pm.exe"),
+            hit("/plugins/Synth5/Synth_5_10_9.zip", "pm.exe [xul.dll .rdata]"),
+            hit("plugins/Mixer/Mixer_1_2.zip", "pm.exe [private]"),
+            hit("dl.rippertest.net/plugins/x.dmg", "pm.exe"),
             hit("/nowhere/else.pkg", "pm.exe"),
-            hit("/plugins/AmpliTube5/other.zip", "other.exe"),
+            hit("/plugins/Synth5/other.zip", "other.exe"),
             hit("setup.exe", "pm.exe")}};
         ur::Group tie{"Download URL", {
             hit("https://a.com/d/1.zip", "t"), hit("https://b.com/d/2.zip", "t"), hit("/d/3.zip", "t")}};
@@ -178,15 +187,15 @@ int main(int argc, char** argv) {
             auto it = std::find_if(r.begin(), r.end(), [&](const ur::Finding& f) { return f.value == value; });
             return it == r.end() ? nullptr : &*it;
         };
-        const auto* resolvedHit = find("https://g1.ikmultimedia.com/plugins/AmpliTube5/AmpliTube_5_10_9.zip");
+        const auto* resolvedHit = find("https://dl.rippertest.net/plugins/Synth5/Synth_5_10_9.zip");
         CHECK(resolvedHit && resolvedHit->captures.size() == 2 &&
-              resolvedHit->captures[0].second == "/plugins/AmpliTube5/AmpliTube_5_10_9.zip" &&
-              resolvedHit->captures[1].second == "https://g1.ikmultimedia.com/plugins/AmpliTube5/AmpliTube_5_10_8.zip");
-        CHECK(find("https://g1.ikmultimedia.com/plugins/TONEX/TONEX_1_2.zip"));
-        CHECK(find("https://g1.ikmultimedia.com/plugins/x.dmg"));
+              resolvedHit->captures[0].second == "/plugins/Synth5/Synth_5_10_9.zip" &&
+              resolvedHit->captures[1].second == "https://dl.rippertest.net/plugins/Synth5/Synth_5_10_8.zip");
+        CHECK(find("https://dl.rippertest.net/plugins/Mixer/Mixer_1_2.zip"));
+        CHECK(find("https://dl.rippertest.net/plugins/x.dmg"));
         const auto* unresolved = find("/nowhere/else.pkg");
         CHECK(unresolved && unresolved->captures.empty());
-        CHECK(find("/plugins/AmpliTube5/other.zip"));
+        CHECK(find("/plugins/Synth5/other.zip"));
         CHECK(find("setup.exe"));
         CHECK(std::is_sorted(r.begin(), r.end(), [](const ur::Finding& a, const ur::Finding& b) {
             return a.value > b.value;
