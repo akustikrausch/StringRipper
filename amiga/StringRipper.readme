@@ -19,5 +19,7 @@ allow at least 1 mib for workbench. the readme covers manual setup.
 the main program runs on a 68000. alternate builds for 68020, 68030,
 68040 and 68060 are in cpu/. all five run without an fpu.
 
-choose -4pen.lha for four-colour or non-interlaced workbenches.
-the regular edition has colour icons and a classic fallback.
+one lha contains all five programs and both icon sets. after choosing
+the cpu in install, keep colour (with classic fallback) or choose
+classic (four colours) for a four-colour or non-interlaced workbench.
+you can cancel during selection before copying starts.

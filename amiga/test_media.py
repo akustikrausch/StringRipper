@@ -102,7 +102,10 @@ def check_media(build, checker):
         script = (drawer / "Install").read_text()
         assert name in script
         check_guide(drawer / "StringRipper.guide")
-        assert f'(set drawer-icon "/{name}.info")' in script
+        assert script.index('(set cpu (askchoice') < script.index('(set style (askchoice')
+        assert '(set artwork "Icons/Colour")' in script
+        assert '(if (= style 1) (set artwork "Icons/Classic"))' in script
+        assert '(infos)' not in script
         assert "(copyfiles (source drawer-icon) (dest parent))" in script
         assert "(exists (cat target \".info\"))" in script
         programs = re.findall(r'\(set program "([^"]+)"\)', script)
@@ -113,21 +116,21 @@ def check_media(build, checker):
         expected = classic | extras if native else classic
         assert set(programs) == expected
         assert {p.relative_to(drawer).as_posix() for p in drawer.rglob("StringRipper")} == expected
-        four = Path(tmp) / "four"
-        stage(build, four, four_pens=True)
-        assert [p.relative_to(tree) for p in files(tree)] == [p.relative_to(four) for p in files(four)]
-        for f in files(four):
-            normal = tree / f.relative_to(four)
-            if f.suffix == ".info":
-                kind = f.read_bytes()[48]
-                tool = {"Install.info": b"Installer", "StringRipper.guide.info": b"MultiView"}
-                check_icon(f, kind, tool.get(f.name), classic=True)
-                assert normal.read_bytes().startswith(f.read_bytes())
-            elif f.name != "SHA256SUMS":
-                assert f.read_bytes() == normal.read_bytes()
-        flat = four / name
-        assert (flat / "SHA256SUMS").read_text() == manifest(
-            [f for f in files(flat) if f.name != "SHA256SUMS"], flat)
+        for label, icon, kind, tool in (
+                ("drawer", tree / (name + ".info"), 2, None),
+                ("guide", drawer / "StringRipper.guide.info", 4, b"MultiView"),
+                ("program", drawer / "StringRipper.info", 3, None)):
+            var = label + "-icon"
+            dest = "parent" if label == "drawer" else "target"
+            assert f'(set {var} (tackon artwork "{icon.name}"))' in script
+            assert script.index(f'(not (exists {var}))') < script.index('(makedir target)')
+            assert f'(copyfiles (source {var}) (dest {dest}))' in script
+            colour = drawer / "Icons" / "Colour" / icon.name
+            classic = drawer / "Icons" / "Classic" / icon.name
+            check_icon(colour, kind, tool)
+            check_icon(classic, kind, tool, classic=True)
+            assert colour.read_bytes() == icon.read_bytes()
+            assert colour.read_bytes().startswith(classic.read_bytes())
         sums = drawer / "SHA256SUMS"
         assert sums.read_text() == manifest([f for f in files(drawer) if f != sums], drawer)
         if not native:

@@ -7,12 +7,24 @@ No compiler or installation step is required.
 
 ## Verify and start
 
-Place the release ZIP and its matching .sha256 file in a new folder.
-Open Terminal in that folder. Stop if either check fails. The archive
-creates a folder with the same base name. Always use an empty destination.
+Place the Mac ZIP and the release `SHA256SUMS` in a new, empty folder.
+Open Terminal there. The first check selects exactly one Mac ZIP entry
+from the shared list. The second checks the files inside the unpacked
+folder against its own `SHA256SUMS`. Stop if either check fails.
 
 ~~~bash
-shasum -a 256 -c StringRipper-1.8.0-macos.sha256 &&
+entry=$(awk -v zip='StringRipper-1.8.0-macos.zip' '
+  $NF == zip { count++; line = $0; hash = $1 }
+  END {
+    if (count != 1 || length(hash) != 64 || hash !~ /^[0-9a-f]+$/ ||
+        line != (hash "  " zip)) {
+      print "Missing, duplicate or invalid Mac ZIP checksum" > "/dev/stderr"
+      exit 1
+    }
+    print line
+  }
+' SHA256SUMS) &&
+printf '%s\n' "$entry" | shasum -a 256 -c - &&
 unzip -n -q StringRipper-1.8.0-macos.zip &&
 cd StringRipper-1.8.0-macos &&
 shasum -a 256 -c SHA256SUMS &&

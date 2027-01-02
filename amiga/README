@@ -1,13 +1,21 @@
 stringripper %VERSION% for classic amiga
 
-use -4pen.lha for a four-colour or non-interlaced workbench.
-the regular archive has colour icons and classic fallback images.
-unpack either archive into an empty drawer. both have the same code.
+unpack the whole lha into an empty drawer. it contains all five
+programs and both icon sets. open stringripper to try the 68000
+version. the unpacked icons use colour with a classic fallback.
 
-open stringripper or double-click install. choose a writable parent
-drawer. install creates stringripper-%VERSION%. an existing drawer or
-.info of that name stops installation. choose 68000 if unsure.
-the 020, 030, 040 and 060 builds also run without an fpu.
+double-click install. choose a writable parent drawer, then your
+processor. choose 68000 if unsure. the 020, 030, 040 and 060 builds
+also run without an fpu. next choose the icons for your installation.
+
+  colour (with classic fallback)   48 by 48 pixels, default
+  classic (four colours)           48 by 24 pixels
+
+try classic on a four-colour or non-interlaced workbench.
+
+you can cancel during selection before copying starts. install creates
+stringripper-%VERSION%. an existing drawer or .info of that name stops
+installation. keep your own documents and exports separate.
 use stack 16384 in a shell. stringripper --version identifies the build.
 
 use amigaos 2.04 or later and at least 640 x 200 with an 8 point
@@ -46,10 +54,16 @@ with the stringripper port accepts arexx. other windows stay local.
 open stringripper.guide in multiview or an amigaguide reader for
 commands, examples, errors, menus, limits and shortcuts.
 
-without installer, create a new drawer. copy stringripper and its
-.info from the top drawer or the matching cpu drawer. add readme,
-license, example.rexx, stringripper.guide and its .info from the top
-drawer. keep your own documents and exports separate.
+without installer, choose a parent where stringripper-%VERSION% and
+its .info are both absent. create the stringripper-%VERSION% drawer.
+copy stringripper from the top drawer for 68000 or the matching cpu
+drawer. add readme, license, example.rexx and stringripper.guide
+from the top drawer. use the shell to copy the files without icons.
+
+choose icons/colour or icons/classic in the unpacked drawer.
+copy stringripper.info and stringripper.guide.info from that set
+into the new drawer. copy stringripper-%VERSION%.info from the same
+set into its parent, alongside the new drawer.
 
 for a desktop icon, select the installed program and choose
 icons / leave out. use icons / put away before removal.

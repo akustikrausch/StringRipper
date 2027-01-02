@@ -4,7 +4,7 @@ search local files, supported archives and disk images. filter results and expor
 
 - windows x64 has a [window](docs/file-gui.md) and [console](docs/file-cli.md). choose the portable zip or [per-user setup](docs/windows-setup.md).
 - macos has a [universal command line tool](docs/MACOS.md). start with `./stringripper --help`.
-- classic amiga has a [workbench interface](amiga/README), [amigaguide](amiga/StringRipper.guide) and arexx. press d in the window to try the example. choose one archive. use -4pen for four colours.
+- classic amiga has a [workbench interface](amiga/README), [amigaguide](amiga/StringRipper.guide) and arexx. unpack the lha and open install to choose the processor and workbench icons. press d in the window to try the example.
 
 see [formats and limits](docs/containers.md) and [release notes](docs/RELEASE-1.8.0.md).
 check the matching sha-256 before use. unpack into a fresh folder and keep your old files while testing.
@@ -24,5 +24,4 @@ see the [windows build](docs/windows-build.md) and [macos build](docs/macos-buil
 ~~~sh
 sh amiga/build.sh build-68k
 python3 -B amiga/package.py build-68k dist-68k
-python3 -B amiga/package.py --four-pens build-68k dist-68k
 ~~~

@@ -371,16 +371,10 @@ short of space during a scan, in a requester or when the clipboard
 saves its contents to RAM. Close unused windows. Type the path to
 avoid loading a requester or use the batch commands.
 
-Choose one archive. Both have the same programs and installer.
-Use @{b}-4pen.lha@{ub} for a four-colour or non-interlaced Workbench.
-Its two-plane icons use 48 by 24 pixels and change when selected.
-The regular archive has 48 by 48 colour icons for square pixels
-and includes the classic images for older icon libraries.
-
-Unpack the complete archive. Double-click @{b}Install@{ub}, choose a
-writable parent drawer and select the processor. Installer creates
-StringRipper-%VERSION% there. An existing drawer or icon of that name
-stops installation. Keep your exports elsewhere.
+Unpack the complete LHA into an empty drawer. It contains all five
+programs and both icon sets. The unpacked files have colour icons
+with classic fallback images. Double-click @{b}Install@{ub}, choose a
+writable parent drawer and select the processor.
 
 The 68000 program works across the supported 68k family. The
 68020, 68030, 68040 and 68060 alternatives live under CPU in the
@@ -390,6 +384,22 @@ program checks the CPU flags supplied by the system. If its flag
 is missing the program exits with code 10. Use the compatible
 68000 program when the system cannot identify the CPU.
 
+@{b}Choose icons@{ub}
+After choosing the CPU, select the icons for the installed drawer,
+program and guide. Either set works with every CPU.
+
+  Colour (with classic fallback)
+    The default uses 48 by 48 pixels for square-pixel screens.
+    Older icon libraries can display the classic images.
+  Classic (four colours)
+    Use these 48 by 24 pixel icons for a four-colour or
+    non-interlaced Workbench. They change when selected.
+
+You can cancel during selection before copying starts. Installer
+creates StringRipper-%VERSION% in the chosen parent. An existing
+drawer or icon of that name stops installation. Keep exports
+elsewhere.
+
 @{b}Desktop icon@{ub}
 Open the installed drawer. Select StringRipper alone and choose
 Icons / Leave Out. Double-click the StringRipper icon to start.
@@ -397,10 +407,18 @@ Use Icons / Put Away to return the icon to its drawer. The program
 stays in the original drawer in both cases.
 
 @{b}Manual installation@{ub}
-Create a fresh drawer. Copy StringRipper and its .info from the
-unpacked drawer for 68000, or from the matching CPU subdrawer.
-Copy StringRipper.guide and its .info, README, example.rexx and
-LICENSE from the unpacked drawer. Start StringRipper by its icon.
+Choose a parent where neither StringRipper-%VERSION% nor its .info
+exists. Use the Shell so you can copy files and icons separately.
+Create the drawer StringRipper-%VERSION%. Copy StringRipper into it
+from the unpacked drawer for 68000 or the matching CPU subdrawer.
+Add StringRipper.guide, README, example.rexx and LICENSE from the
+unpacked drawer.
+
+Open Icons/Colour or Icons/Classic in the unpacked drawer. Copy
+StringRipper.info and StringRipper.guide.info from that set into
+the new drawer. Copy StringRipper-%VERSION%.info from the same set
+into the parent, alongside the new drawer. Start StringRipper
+by its icon.
 
 Install needs Installer. The guide icon calls MultiView. On older
 systems open the file in an available AmigaGuide reader. Browse

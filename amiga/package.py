@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the private classic Amiga distribution."""
+"""Build the classic Amiga distribution."""
 
 import hashlib
 import os
@@ -55,18 +55,25 @@ def artwork(file, four_pens):
     return raw[:pos]
 
 
-def stage(build, tree, four_pens=False):
+def stage(build, tree):
     native = powerpc(build)
     drawer = tree / name
     drawer.mkdir(parents=True)
-    (tree / (name + ".info")).write_bytes(artwork("Drawer.info", four_pens))
+    (tree / (name + ".info")).write_bytes(artwork("Drawer.info", False))
     for item in ["Install", "README", "StringRipper.guide", "example.rexx", "test_port.rexx"]:
         (drawer / item).write_bytes(template(item))
     for item in ["Install.info", "StringRipper.guide.info"]:
-        (drawer / item).write_bytes(artwork(item, four_pens))
+        (drawer / item).write_bytes(artwork(item, False))
     (drawer / "LICENSE").write_bytes((here.parent / "LICENSE").read_bytes())
 
-    icon = artwork("StringRipper.info", four_pens)
+    for style in ("Colour", "Classic"):
+        dest = drawer / "Icons" / style
+        dest.mkdir(parents=True)
+        for item in ("Drawer.info", "StringRipper.info", "StringRipper.guide.info"):
+            target = name + ".info" if item == "Drawer.info" else item
+            (dest / target).write_bytes(artwork(item, style == "Classic"))
+
+    icon = artwork("StringRipper.info", False)
     marker = b"$VER: StringRipper " + version.encode("ascii") + b"\0"
     for cpu in ["68000", "68020", "68030", "68040", "68060"]:
         target = drawer if cpu == "68000" else drawer / "CPU" / cpu
@@ -98,16 +105,14 @@ def stage(build, tree, four_pens=False):
     (drawer / "SHA256SUMS").write_text(sums, encoding="ascii")
 
 
-def package(build, out, four_pens=False):
+def package(build, out):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         tree, check = root / "tree", root / "check"
-        stage(build, tree, four_pens)
+        stage(build, tree)
         check.mkdir()
         label = name + ("-PPC" if powerpc(build) else "")
-        if four_pens:
-            label += "-4pen"
         archive = root / (label + ".lha")
         paths = [p.relative_to(tree) for p in files(tree)]
         stamp = int(os.getenv("SOURCE_DATE_EPOCH", (build / "StringRipper").stat().st_mtime))
@@ -125,10 +130,6 @@ def package(build, out, four_pens=False):
             description += (b"\nalso includes native powerpc builds for warpos and amigaos 4.1.\n"
                             b"warpos needs warpup 5.1 with powerpc.library 16.1p2.\n"
                             b"amigaos 4 needs newlib. see the guide for details.\n")
-        if four_pens:
-            description += b"\nthis edition uses only classic four-colour workbench icons.\n"
-        else:
-            description += b"\nthis edition includes colour icons with classic fallback images.\n"
         readme.write_bytes(description)
         sha = root / (label + ".sha256")
         sha.write_text(manifest([archive, readme], root), encoding="ascii")
@@ -152,12 +153,9 @@ def package(build, out, four_pens=False):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    four_pens = args[:1] == ["--four-pens"]
-    if four_pens:
-        args = args[1:]
     if len(args) != 2 or args[0].startswith("-"):
-        sys.exit("usage: python3 package.py [--four-pens] BUILD_DIRECTORY DIST_DIRECTORY")
+        sys.exit("usage: python3 package.py BUILD_DIRECTORY DIST_DIRECTORY")
     try:
-        package(Path(args[0]), Path(args[1]), four_pens)
+        package(Path(args[0]), Path(args[1]))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"package failed: {error}")
