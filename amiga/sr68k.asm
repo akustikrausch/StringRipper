@@ -147,6 +147,38 @@ _seek_byte:
 _seek_text:
         movem.l d3-d4,-(sp)
         moveq   #0,d3
+        ifd     SR_WIDE68K
+        ; Keep short runs scalar. Each table step advances at most 127 bytes.
+strides equ     8
+span    equ     strides*127
+.probe:
+        move.b  (a0,d2.w),d3
+        move.b  (a2,d3.w),d3
+        bmi     .pair
+        adda.w  d3,a0
+        cmpa.l  a1,a0
+        bcc     .end
+        move.l  a1,d4
+        sub.l   a0,d4
+        cmp.l   #span,d4
+        bls     .again
+        lea     -span(a1),a1
+        adda.w  d2,a0
+        adda.w  d2,a1
+        ; a0 tracks the anchor until a candidate or the tail.
+.bulk:
+        rept    strides
+        move.b  (a0),d3
+        move.b  (a2,d3.w),d3
+        bmi.s   .candidate
+        adda.w  d3,a0
+        endr
+        cmpa.l  a1,a0
+        bcs.s   .bulk
+        suba.w  d2,a0
+        suba.w  d2,a1
+        lea     span(a1),a1
+        endif
 .again:
         move.b  (a0,d2.w),d3
         move.b  (a2,d3.w),d3
@@ -155,11 +187,27 @@ _seek_text:
         adda.w  d3,a0
         cmpa.l  a1,a0
         bcs.s   .again
+.end:
         move.l  a1,a0
 .done:
         move.l  a0,d0
         movem.l (sp)+,d3-d4
         rts
+        ifd     SR_WIDE68K
+.candidate:
+        suba.w  d2,a0
+        suba.w  d2,a1
+        lea     span(a1),a1
+        move.w  (a0),d4
+        or.w    d1,d4
+        cmp.w   d4,d0
+        beq.s   .done
+        neg.b   d3
+        adda.w  d3,a0
+        cmpa.l  a1,a0
+        bcc.s   .end
+        bra     .probe
+        endif
 .pair:
         ifd     SR_FAST68K
         move.w  (a0),d4

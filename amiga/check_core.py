@@ -37,6 +37,8 @@ def check_loop():
 
 def assembler(cpu, fmt):
     flags = [] if cpu == "68000" else ["-DSR_FAST68K"]
+    if cpu in ("68040", "68060"):
+        flags.append("-DSR_WIDE68K")
     run("vasmm68k_mot", "-quiet", "-m" + cpu, *flags, "-F" + fmt,
         src / "sr68k.asm", "-o", "seek.o")
     return flags

@@ -19,7 +19,13 @@ for cpu in 68000 68020 68030 68040 68060; do
     asm=sr68k.o
     options=-size
     case "$cpu" in
-        68020|68030|68040|68060) asm=fast.o; options=-DSR_FAST68K ;;
+        68020|68030) asm=fast.o; options=-DSR_FAST68K ;;
+        68040|68060)
+            asm="fast-$cpu.o"
+            options=-DSR_FAST68K
+            "$VBCC/bin/vasmm68k_mot" -quiet -m"$cpu" -DSR_FAST68K -DSR_WIDE68K \
+                -Fhunk "$src/sr68k.asm" -o "$asm"
+            ;;
     esac
     required=0
     if [ "$cpu" != 68000 ]; then
