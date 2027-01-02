@@ -288,11 +288,15 @@ inline PresetCli presetCli(const std::vector<std::string>& args, std::filesystem
     std::vector<std::string> names;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
-        if (a == "--help" || a == "-h" || a == "/?") return {};
+        if (a == "--") break;
+        if (a == "--version" || a == "-V" || a == "--help" || a == "-h" || a == "/?") return {};
         if (a == "--list-user-presets") { result.list = true; continue; }
         if (a == "--user-preset" || a == "--presets-file" || a == "--regex" || a == "--preset" ||
             a == "--file" || a == "--folder" || a == "--pid" || a == "--name" ||
-            a == "--scheme" || a == "--out" || a == "--format" || a == "--ignore" ||
+            a == "--unfavorite" || a == "--filter" || a == "--inspect" || a == "--length" ||
+            a == "--live" || a == "--passes" ||
+            a == "--new-since" || a == "--petscii" || a == "--ignore-file" || a == "--threads" ||
+            a == "--wait" || a == "--every" || a == "--scheme" || a == "--out" || a == "--format" || a == "--ignore" ||
             a == "--include" || a == "--exclude" || a == "--min-size" || a == "--max-size" ||
             a == "--modified-after" || a == "--modified-before" || a == "--range-start" ||
             a == "--range-end" || a == "--db" || a == "--save-session" ||

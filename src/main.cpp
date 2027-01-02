@@ -1,6 +1,3 @@
-/* StringRipper: URLs and regex out of a process or files. Win32 GUI + CLI.
-   reader = FXChainPlayer's ripBackend(), scan = the pool in scan_driver.hpp. */
-
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -19,9 +16,9 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <ole2.h>
 #include <richedit.h>
-#include <dbghelp.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -57,13 +54,11 @@ namespace Gdiplus { using std::min; using std::max; }     /* NOMINMAX took the m
 #include "scan_driver.hpp"
 #include "file_read.hpp"
 #include "scan_service.hpp"
-#include "process_scan_win32.hpp"
-#include "token_tools.hpp"
-#include "process_guard_win32.hpp"
+#include "petscii.hpp"
+#include "file_cli.hpp"
 #include "session_store.hpp"
-#include "update.hpp"
-#include "audio/rip_backend.h"
 #include "version.h"
+#include "update_validation.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -77,7 +72,6 @@ namespace Gdiplus { using std::min; using std::max; }     /* NOMINMAX took the m
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
 name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
@@ -145,12 +139,21 @@ static bool elevated() {
 
 // ---------------------------------------------------------------- CLI
 
+// A detached GUI-subsystem executable can inherit a pipe without CRT streams.
+static void cliPathMessage(DWORD stream, const std::string& message) {
+    HANDLE handle = GetStdHandle(stream);
+    DWORD written = 0;
+    if (handle && handle != INVALID_HANDLE_VALUE &&
+        WriteFile(handle, message.data(), static_cast<DWORD>(message.size()), &written, nullptr)) return;
+    std::fputs(message.c_str(), stream == STD_ERROR_HANDLE ? stderr : stdout);
+}
+
 static int runCli(int argc, wchar_t** argv) {
     UINT cp = 0;
     if (::AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE* f = nullptr;
-        freopen_s(&f, "CONOUT$", "w", stdout);
-        freopen_s(&f, "CONOUT$", "w", stderr);
+        if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_CHAR) freopen_s(&f, "CONOUT$", "w", stdout);
+        if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_CHAR) freopen_s(&f, "CONOUT$", "w", stderr);
         cp = GetConsoleOutputCP();
         SetConsoleOutputCP(CP_UTF8);                  // findings are UTF-8; hand the shell its code page back
     }
@@ -159,185 +162,11 @@ static int runCli(int argc, wchar_t** argv) {
     try {
         std::vector<std::string> args;
         for (int i = 1; i < argc; ++i) args.push_back(narrow(argv[i]));
-        cli = ur::parseCliArgs(args, ur::presetCli(args, ur::executablePresets(argv[0])), true);
-    } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
+        cli = ur::parseCliArgs(args, ur::presetCli(args, ur::executablePresets(argv[0])), false);
+    } catch (const std::exception& e) { cliPathMessage(STD_ERROR_HANDLE, std::string("error: ") + e.what() + "\n"); return 2; }
     ur::poolSetup().threads = cli.threads;
     ur::poolSetup().enter = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
-    auto& o = cli.options;
-    auto& inputs = cli.inputs;
-    auto& selection = cli.selection;
-    uint32_t pid = cli.pid;
-    std::string name = cli.name;
-    const auto& format = cli.format;
-    if (cli.preset.list && !cli.help) {
-        for (const auto& p : cli.preset.presets) std::printf("%s\n", p.name.c_str());
-        return 0;
-    }
-
-    if (cli.help || (inputs.empty() && pid == 0 && name.empty() && cli.wait.empty() && cli.runJob.empty() &&
-                     !cli.listJobs && !cli.listFavorites && cli.favorite.empty() &&
-                     !cli.openSession && !cli.compareA)) {
-        std::printf(
-            "StringRipper " STRINGRIPPER_VERSION " - extract URLs or regex matches from processes and files.\n\n"
-            "Usage:\n"
-            "  StringRipper.exe --pid N            [options]   scan a running process\n"
-            "  StringRipper.exe --name APP.exe     [options]   scan every running instance of it\n"
-            "  StringRipper.exe --file PATH ...    [options]   scan files\n"
-            "  StringRipper.exe --folder PATH ...  [options]   scan a folder (recursive)\n"
-            "  StringRipper.exe --wait APP*.exe    [options]   catch it when it starts, scan until it exits\n\n"
-            "Options:\n"
-            "  --regex PAT      regex mode with a custom pattern (ECMAScript syntax, matched by PCRE2)\n"
-            "  --preset IDS     regex presets: email,ipv4,ipv6,guid,apikey,jwt,filepath,fileurl\n"
-            "  --scheme LIST    URL mode: only these schemes (e.g. http,https)\n"
-            "  --icase          case-insensitive matching\n"
-            "  --no-ascii --no-utf16 --no-base64 --no-hex --no-escaped --no-inflate   turn off a decoder\n"
-            "  --tree           with --pid or --wait: the process and everything it started\n"
-            "  --every N        with --wait: seconds between passes (default 2)\n"
-            "  --threads N      scan workers, 1 to 64 (default: cores minus two, at most 16)\n"
-            "  --ignore RULE    hide a host (and its subdomains), a *glob* or =exact value; repeatable\n"
-            "  --out FILE       write results to FILE (never uses the clipboard)\n\n"
-            "  --format TYPE    txt (default), csv, json or sqlite\n"
-            "  --include GLOBS --exclude GLOBS  file and folder patterns\n"
-            "  --min-size N --max-size N  file size filter in bytes\n"
-            "  --modified-after UNIX --modified-before UNIX  file date filter\n"
-            "  --range-start N --range-end N  byte range, end exclusive\n"
-            "  --db FILE --save-session NAME --open-session ID\n"
-            "  --compare-sessions ID1 ID2  show added and removed results\n"
-            "  --save-job NAME --run-job NAME --list-jobs  reusable scan jobs\n"
-            "  --favorite PATH --favorites  mark or list favorite sources\n"
-            "  --user-preset NAME       load a saved regex user preset\n"
-            "  --list-user-presets      list saved preset names and exit\n"
-            "  --presets-file PATH      INI location (default: next to executable)\n\n"
-            "Runs as the invoking user; start elevated yourself if a target needs it.\n\n"
-            "Reading a process reuses FXChainPlayer's ripper backend; scanning is multi-threaded.\n");
-        return cli.help ? 0 : 2;
-    }
-
-    try {
-        if (cli.listJobs || cli.listFavorites || !cli.favorite.empty() || cli.openSession ||
-            cli.compareA || !cli.runJob.empty()) {
-            ur::SessionStore db(cli.dbFile);
-            if (cli.listJobs) { for (const auto& job : db.listJobs()) std::puts(job.c_str()); return 0; }
-            if (cli.listFavorites) { for (const auto& item : db.favorites("source")) std::puts(item.c_str()); return 0; }
-            if (!cli.favorite.empty()) { db.setFavorite("source", cli.favorite, true); return 0; }
-            if (cli.openSession) {
-                const auto text = ur::exportResults(db.loadSession(cli.openSession).groups,
-                                                    format == "sqlite" ? "txt" : format);
-                std::fwrite(text.data(), 1, text.size(), stdout); return 0;
-            }
-            if (cli.compareA) {
-                const auto delta = ur::compareSessions(db.loadSession(cli.compareA).groups,
-                                                       db.loadSession(cli.compareB).groups);
-                const auto text = "Added:\n" + ur::exportResults(delta.added, "txt") +
-                                  "\nRemoved:\n" + ur::exportResults(delta.removed, "txt");
-                std::fwrite(text.data(), 1, text.size(), stdout); return 0;
-            }
-            auto job = db.loadJob(cli.runJob);
-            if (!job) throw std::runtime_error("unknown job: " + cli.runJob);
-            o = job->options; selection = job->files; inputs = job->sources; pid = job->pid;
-            if (inputs.empty()) {
-                if (job->processName.empty()) throw std::runtime_error("Process job has no name; save it again");
-                std::vector<std::pair<uint32_t, std::string>> active;
-                for (const auto& process : fxchain::ripBackend().enumerate())
-                    active.emplace_back(process.pid, process.name);
-                auto resolved = ur::resolveProcessJob(*job, active);
-                if (!resolved) throw std::runtime_error("Process is not running: " + job->processName);
-                pid = *resolved; name.clear();
-            }
-        }
-    } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
-
-    if (!cli.jobName.empty()) {
-        try {
-            ur::SessionStore db(cli.dbFile);
-            ur::ScanJob job{cli.jobName, inputs, pid, o, selection, 0};
-            if (inputs.empty()) {
-                job.processName = name;
-                if (job.processName.empty()) for (const auto& process : fxchain::ripBackend().enumerate())
-                    if (process.pid == pid) { job.processName = process.name; break; }
-                if (job.processName.empty()) throw std::runtime_error("Process is not running");
-            }
-            db.saveJob(job);
-        } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
-    }
-
-    std::unique_ptr<ur::Detector> det;
-    try { det = std::make_unique<ur::Detector>(o); }
-    catch (const ur::RegexError& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
-
-    std::vector<ur::Group> groups;
-    if (!cli.wait.empty()) {
-        static std::atomic<bool> stop{false};
-        SetConsoleCtrlHandler([](DWORD t) -> BOOL {
-            if (t != CTRL_C_EVENT && t != CTRL_BREAK_EVENT) return FALSE;
-            stop = true; return TRUE;
-        }, TRUE);
-        std::fprintf(stderr, "waiting for %s, ctrl+c stops and keeps what was found\n", cli.wait.c_str());
-        auto run = ur::catchProcesses(*det, cli.wait, cli.every * 1000, cli.tree, [] { return stop.load(); },
-            [](const ur::CatchRun& r) { std::fprintf(stderr, "pass %zu: %zu results\n", r.passes, ur::countFindings(r.groups)); });
-        for (const auto& c : run.caught) std::fprintf(stderr, "caught %s\n", c.c_str());
-        groups = std::move(run.groups);
-    } else if (!name.empty()) {
-        std::vector<uint32_t> pids;
-        for (const auto& p : fxchain::ripBackend().enumerate())
-            if (_stricmp(p.name.c_str(), name.c_str()) == 0 || _stricmp(p.name.c_str(), (name + ".exe").c_str()) == 0)
-                pids.push_back(p.pid);
-        if (pids.empty()) { std::fprintf(stderr, "error: no running process named %s\n", name.c_str()); return 2; }
-        auto scan = ur::scanProcesses(*det, pids, true, {});
-        if (!scan.opened) {
-            std::fprintf(stderr, "error: cannot open %s%s\n", name.c_str(),
-                         scan.needsElevation ? " (needs elevation: run as administrator)" : "");
-            return 2;
-        }
-        if (scan.denied) std::fprintf(stderr, "note: %zu of %zu instances could not be opened\n", scan.denied, pids.size());
-        groups = std::move(scan.groups);
-    } else if (pid && cli.tree) {
-        auto pids = ur::processTree(pid);
-        if (pids.empty()) { std::fprintf(stderr, "error: no running process with pid %lu\n", (unsigned long)pid); return 2; }
-        auto scan = ur::scanProcesses(*det, pids, true, {});
-        if (!scan.opened) { std::fprintf(stderr, "error: cannot open pid %lu\n", (unsigned long)pid); return 2; }
-        groups = std::move(scan.groups);
-    } else if (pid) {
-        bool denied = false, needsElev = false, fdenied = false;
-        groups = ur::scanProcess(*det, pid, {}, denied, needsElev);
-        if (denied) {
-            std::fprintf(stderr, "error: cannot open pid %lu%s\n", (unsigned long)pid,
-                         needsElev ? " (needs elevation: run as administrator)" : "");
-            return 2;
-        }
-    } else {
-        bool fdenied = false;
-        groups = ur::scanPaths(*det, inputs, &fdenied, nullptr, {}, selection);
-        if (fdenied) std::fprintf(stderr, "note: some of that could not be read; try an elevated shell\n");
-    }
-    ur::resolveDownloadHosts(groups);
-    if (!cli.ignore.empty()) groups = ur::filterIgnored(groups, ur::IgnoreRules::parse(cli.ignore));
-
-    if (format == "sqlite" || !cli.sessionName.empty()) {
-        try {
-            ur::SessionStore db(format == "sqlite" && !cli.outFile.empty() ? cli.outFile : cli.dbFile);
-            std::string source = pid ? "pid:" + std::to_string(pid) : !name.empty() ? "name:" + name :
-                                 !cli.wait.empty() ? "wait:" + cli.wait : "";
-            for (const auto& input : inputs) {
-                if (!source.empty()) source += "; ";
-                source += ur::pathUtf8(input);
-            }
-            const auto id = db.saveSession({0, cli.sessionName.empty() ? "Scan" : cli.sessionName,
-                                            source, "", groups});
-            std::printf("saved %zu findings as session %lld\n", ur::countFindings(groups),
-                        static_cast<long long>(id));
-        } catch (const std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 2; }
-        if (format == "sqlite") return 0;
-    }
-
-    std::string text = ur::exportResults(groups, format);
-    if (!cli.outFile.empty()) {
-        if (!writeTextFile(cli.outFile.wstring(), text)) { std::fprintf(stderr, "error: cannot write output file\n"); return 2; }
-        std::printf("wrote %zu results to %S\n", ur::countFindings(groups), cli.outFile.c_str());
-    } else {
-        std::fwrite(text.data(), 1, text.size(), stdout);
-    }
-    return ur::countFindings(groups) ? 0 : 1;
+    return ur::runFiles(cli);
 }
 
 // ---------------------------------------------------------------- GUI
@@ -356,10 +185,11 @@ enum : int {
     ID_PROCESS, ID_DETAILS, ID_D_CLOSE, ID_D_COPY, ID_D_OPEN, ID_D_INSPECT, ID_D_IGNORE
 };
 constexpr UINT WM_APP_DONE = WM_APP + 1;
-constexpr UINT WM_APP_UPDATE_FOUND = WM_APP + 2;   // background check found a newer version
-constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 3; // wParam = percent, download running
-constexpr UINT WM_APP_UPDATE_DONE = WM_APP + 4;     // wParam: 1 = ready to relaunch, 0 = failed (lParam = wchar_t* msg)
-constexpr UINT WM_APP_UPDATE_UPTODATE = WM_APP + 5; // manual check: nothing newer
+constexpr int ID_FOLDER = 1100;
+constexpr UINT WM_APP_SCAN_FILES = WM_APP + 9;
+constexpr wchar_t kFileWindow[] = L"StringRipperFilesWindow";
+constexpr wchar_t kFileMutex[] = L"StringRipper.Files.SingleInstance.v1";
+HWND g_folder = nullptr;
 constexpr UINT WM_APP_DUMP_DONE = WM_APP + 6;      // wParam: 1 = written, lParam = error code
 constexpr UINT WM_APP_PASS = WM_APP + 7;           // catch on start: lParam = merged groups so far
 constexpr UINT WM_APP_DETAIL = WM_APP + 8;         // the focused row changed, once per burst
@@ -450,10 +280,8 @@ RECT g_listCard{};
 int S(int v) { return MulDiv(v, g_dpi, 96); }
 HBRUSH g_bgBrush = nullptr, g_bg2Brush = nullptr;
 
-std::vector<fxchain::RipProcess> g_procsAll;   // full enumeration
-std::vector<fxchain::RipProcess> g_procsView;  // what the combo currently shows
 std::atomic<bool> g_cancelFlag{false};
-std::atomic<bool> g_closing{false};      /* window going away: stops a running dump */
+std::atomic<bool> g_closing{false};
 ur::ScanGate g_scanGate;
 std::atomic<bool> g_scanning{false};
 std::atomic<long long> g_elapsedMs{0};
@@ -472,6 +300,7 @@ std::vector<std::filesystem::path> g_autoRipPaths;
 uint32_t g_autoRipPid = 0;
 bool g_elevated = false;
 bool g_scanDeniedFiles = false;
+std::string g_containerNotes;
 uint32_t g_scanPid = 0;
 bool g_scanDenied = false;
 bool g_scanNeedsElev = false;
@@ -487,18 +316,12 @@ std::thread g_scanThread;
 std::filesystem::path appDataDir();
 void fillPresetPick();
 bool g_portable = false;                           // data next to the exe
-ur::UpdatePrefs g_updatePrefs;
-ur::UpdateInfo g_update;
-std::thread g_updateThread;
-std::atomic<bool> g_updateBusy{false};
-bool g_updateManual = false;                       // true while a user-triggered check runs
 HANDLE g_instanceMutex = nullptr;                  // single-instance guard, released before an update relaunch
 ur::IgnoreRules g_ignore;                          // rules in effect
 std::vector<std::string> g_ignoreLines;            // as the user wrote them, kept in the workspace db
 std::atomic<std::size_t> g_scanTargetsDenied{0}, g_catchCaught{0}, g_catchPasses{0};
 std::string g_catchName;      /* catch on start: the name waited for while the scan thread runs */
 std::filesystem::path dataFile(const wchar_t* name);
-std::filesystem::path updatePrefsPath() { return dataFile(L"update.ini"); }
 /* data\settings.ini: scan workers (0 = automatic) and the browser of "Open in ..." */
 struct Settings {
     unsigned workers = 0;
@@ -509,7 +332,7 @@ struct Settings {
         std::ifstream f(p); std::string line;
         while (std::getline(f, line)) {
             auto eq = line.find('='); if (eq == std::string::npos) continue;
-            const std::string k = ur::UpdatePrefs::trim(line.substr(0, eq)), v = ur::UpdatePrefs::trim(line.substr(eq + 1));
+            const std::string k = ur::presetTrim(line.substr(0, eq)), v = ur::presetTrim(line.substr(eq + 1));
             if (k == "workers") workers = std::min(64u, (unsigned)std::strtoul(v.c_str(), nullptr, 10));
             else if (k == "browser_name") browserName = v;
             else if (k == "browser_path") browserPath = v;
@@ -536,7 +359,6 @@ std::vector<std::string> g_profileNames;
 bool g_applyingPreset = false;
 
 void applyFonts();
-void startUpdateCheck(bool manual);
 void fitColumns();
 void layout(int cw, int ch);
 void relayout(HWND hwnd);
@@ -552,7 +374,6 @@ void placeFilter();
 void showFindingDetails(ur::Finding f);
 std::wstring tokenTime(int64_t t);
 std::wstring ago(int64_t secs);
-uint32_t findingPid(const ur::Finding& f);
 void drawLoad(HDC dc);
 void chipTips(HWND main);
 
@@ -719,10 +540,7 @@ LRESULT CALLBACK comboSub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
                 else two(t.substr(0, at), t.substr(at + 4, t.size() - at - 5));
             }
         }
-        else inkText(dc, typed.empty() ? L"pick a process, or drop files or folders here" : L"no running process has that in its name",
-                     tr, g_fontUi, kText3, fmt);
-        const bool open = SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0;
-        chevron(dc, r.right - cw / 2 - S(2), (r.top + r.bottom) / 2, GetFocus() == h || open ? kAccent2 : kText2, open);
+        else inkText(dc, L"drop files or folders here", tr, g_fontUi, kText2, fmt);
         EndPaint(h, &ps);
         return 0;
     }
@@ -756,13 +574,13 @@ bool isGhost(HWND h) { return h == g_dashboard || h == g_workspace || h == g_set
 bool hasMenu(HWND h) { return h == g_process || h == g_presets || h == g_dIgnore; }
 /* the surface a control of the main window sits on */
 COLORREF behind(HWND h) {
+    if (h == g_source) return kBg2;
     for (HWND t : {g_newOnly, g_ignoreChip, g_bySite, g_details, g_copy, g_save, g_editor, g_clear}) if (t == h) return kMain;
     for (HWND t : {g_dashboard, g_workspace, g_settingsButton, g_about, g_status}) if (t == h) return kBar;
     return kBg;
 }
 bool haveSource() {
-    if (!g_chosenPaths.empty() || SendMessageW(g_source, CB_GETCURSEL, 0, 0) >= 0) return true;
-    return isChecked(g_catch) && controlText(g_search).find_first_not_of(L' ') != std::wstring::npos;
+    return !g_chosenPaths.empty();
 }
 bool keyFocus(const DRAWITEMSTRUCT* d) { return (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT); }
 
@@ -1305,108 +1123,27 @@ void showAbout() {
     std::string s;
     s += "StringRipper " STRINGRIPPER_VERSION "  by Akustikrausch\r\n";
     s += "build " UR_STR(STRINGRIPPER_BUILD) "  " __DATE__ "\r\n\r\n";
-    s += "URLs and regex out of a process, its children or files.\r\n";
+    s += "Find URLs and regex matches in files, folders and archives.\r\n";
     s += "Win32, C++20, static CRT, one exe, no DLLs.\r\n";
     s += "Workers below normal priority, count in Settings. URL match hand-rolled.\r\n";
     s += "Regex by PCRE2 10.49 with its JIT (BSD licence, Philip Hazel, Zoltan Herczeg).\r\n";
     s += "ASCII/ANSI/UTF-8, UTF-16, Base64, Hex, escaped, gzip/zlib (own inflater).\r\n";
     s += "JWT decode, sites by the Public Suffix List (MPL 2.0, 2026-12-06).\r\n";
-    s += "Reader from Akustikrausch's FXChainPlayer.\r\n";
     s += "Settings and workspace: " + narrow(appDataDir().wstring().c_str()) +
          (g_portable ? "  (next to the exe)\r\n\r\n" : "  (exe folder is read-only)\r\n\r\n");
-    s += "Check for updates now?";
-    if (MessageBoxW(g_main, widen(s).c_str(), L"About StringRipper",
-                    MB_YESNO | MB_ICONINFORMATION) == IDYES)
-        startUpdateCheck(true);
+    MessageBoxW(g_main, widen(s).c_str(), L"About StringRipper", MB_OK | MB_ICONINFORMATION);
 }
 
-void fillCombo() {
-    static std::vector<std::wstring> shown;
-    std::vector<std::wstring> lines;
-    for (const auto& p : g_procsView) {
-        wchar_t line[256];
-        _snwprintf_s(line, _TRUNCATE, L"%s   (pid %u, %llu MB%s%s)",
-                     widen(p.name).c_str(), p.pid,
-                     (unsigned long long)(p.workingSetBytes / (1024 * 1024)),
-                     p.bits == 32 ? L", 32-bit" : L"",
-                     p.access == fxchain::RipAccess::NeedsElevation ? L", needs admin" : L"");
-        lines.emplace_back(line);
-    }
-    if (lines == shown) { SendMessageW(g_source, CB_SETCURSEL, (WPARAM)-1, 0); return; }
-    /* combo and list would repaint for every line */
-    COMBOBOXINFO ci{sizeof(ci)}; GetComboBoxInfo(g_source, &ci);
-    for (HWND h : {g_source, ci.hwndList}) if (h) SendMessageW(h, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(g_source, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_source, CB_INITSTORAGE, lines.size(), 256 * lines.size());
-    for (const auto& l : lines) SendMessageW(g_source, CB_ADDSTRING, 0, (LPARAM)l.c_str());
-    for (HWND h : {ci.hwndList, g_source}) if (h) SendMessageW(h, WM_SETREDRAW, TRUE, 0);
-    if (!SendMessageW(g_source, CB_GETDROPPEDSTATE, 0, 0) && ci.hwndList) ShowWindow(ci.hwndList, SW_HIDE);    /* redraw on marks it visible */
-    InvalidateRect(g_source, nullptr, FALSE);
-    shown = std::move(lines);
-}
-
-uint32_t selectedPid();
-bool selectPid(uint32_t pid);
-/* typed text picks its first match, names that start with it before others; no text picks nothing */
-void applyProcFilter() {
-    const uint32_t keep = selectedPid();
-    const std::string query = lower(narrow(controlText(g_search).c_str()));
-    g_procsView.clear();
-    for (const auto& p : g_procsAll) {
-        if (query.empty() || lower(p.name).find(query) != std::string::npos) g_procsView.push_back(p);
-    }
-    fillCombo();
-    if (query.empty()) { if (keep) selectPid(keep); }
-    else if (!g_procsView.empty()) {
-        auto it = std::find_if(g_procsView.begin(), g_procsView.end(), [&](const auto& p) { return lower(p.name).rfind(query, 0) == 0; });
-        SendMessageW(g_source, CB_SETCURSEL, it == g_procsView.end() ? 0 : it - g_procsView.begin(), 0);
-    }
-    sourceChanged();
-}
-
-uint32_t selectedPid() {
-    int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
-    return (sel >= 0 && sel < (int)g_procsView.size()) ? g_procsView[sel].pid : 0;
-}
-bool selectPid(uint32_t pid) {
-    for (int i = 0; i < (int)g_procsView.size(); ++i)
-        if (g_procsView[i].pid == pid) { SendMessageW(g_source, CB_SETCURSEL, i, 0); sourceChanged(); return true; }
-    return false;
-}
-/* the process the source field shows: none while it shows files or a name to wait for */
-uint32_t shownPid() {
-    if (!g_chosenPaths.empty()) return 0;
-    if (isChecked(g_catch) && controlText(g_search).find_first_not_of(L' ') != std::wstring::npos) return 0;
-    return selectedPid();
-}
 void sourceChanged() {
+    std::wstring text = L"Drop files or folders here";
+    if (!g_chosenPaths.empty()) {
+        text = g_chosenPaths.front().wstring();
+        if (g_chosenPaths.size() > 1) text = std::to_wstring(g_chosenPaths.size()) + L" paths: " + text;
+    }
+    SetWindowTextW(g_source, text.c_str());
     for (HWND h : {g_source, g_scan}) InvalidateRect(h, nullptr, FALSE);
 }
 
-void sortProcs() {
-    std::sort(g_procsAll.begin(), g_procsAll.end(),
-              [](const fxchain::RipProcess& a, const fxchain::RipProcess& b) {
-                  return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
-              });
-}
-void refreshProcesses() {
-    const uint32_t keep = selectedPid();
-    g_procsAll = fxchain::ripBackend().enumerate();
-    sortProcs();
-    applyProcFilter();
-    if (keep) selectPid(keep);
-}
-
-/* poll: drop results whose process has exited. the full process list is costly (handles,
-   audio sessions), so it is rebuilt only when pids changed and the list is about to be seen */
-std::unordered_set<uint32_t> livePids() {
-    std::vector<DWORD> ids(1024);
-    DWORD got = 0;
-    while (EnumProcesses(ids.data(), DWORD(ids.size() * sizeof(DWORD)), &got) && got == ids.size() * sizeof(DWORD))
-        ids.resize(ids.size() * 2);
-    return std::unordered_set<uint32_t>(ids.begin(), ids.begin() + got / sizeof(DWORD));
-}
-std::unordered_set<uint32_t> g_livePids;
 struct ResultSlot {
     std::vector<ur::Group> last, fresh, previous;
     ur::ScanComparison comparison;
@@ -1418,65 +1155,44 @@ struct ResultSlot {
     uint32_t pid = 0;
     std::vector<uint32_t> pids;
 } g_otherSlot;
-bool g_procsStale = false;
-/* rebuild the process list if pids changed since the last rebuild */
-void syncProcs() {
-    if (!g_procsStale) return;
-    g_procsStale = false;
-    auto now = fxchain::ripBackend().enumerate();
-    std::unordered_set<uint32_t> before, listed;
-    for (const auto& p : g_procsAll) before.insert(p.pid);
-    for (const auto& p : now) listed.insert(p.pid);
-    if (before == listed) return;
-    uint32_t keep = selectedPid();
-    g_procsAll = std::move(now);
-    sortProcs();
-    applyProcFilter();
-    if (keep) selectPid(keep);
-}
-void autoRefreshProcs() {
-    if (g_scanning) return;
-    std::unordered_set<uint32_t> after = livePids();
-    if (after.empty()) return;
-    auto gone = [&](uint32_t p) { return !after.count(p); };
-    if ((g_otherSlot.pid && gone(g_otherSlot.pid)) ||
-        (!g_otherSlot.pids.empty() && std::all_of(g_otherSlot.pids.begin(), g_otherSlot.pids.end(), gone))) {
-        std::wstring f = std::move(g_otherSlot.filter);
-        g_otherSlot = ResultSlot{};
-        g_otherSlot.filter = std::move(f);
-        g_otherSlot.status = L"The scanned process exited; results cleared.";
-    }
-    if (after == g_livePids) return;
-    g_livePids = after;
-    if (!g_resultsPids.empty()) {
-        g_resultsPids.erase(std::remove_if(g_resultsPids.begin(), g_resultsPids.end(),
-                                           [&](uint32_t p) { return !after.count(p); }), g_resultsPids.end());
-        if (g_resultsPids.empty()) {
-            clearResults();
-            g_statusFull = L"The scanned processes exited; results cleared.";
-            SetWindowTextW(g_status, g_statusFull.c_str());
-        }
-    }
-    if (g_resultsPid && !after.count(g_resultsPid)) {
-        clearResults();
-        g_statusFull = L"The scanned process exited; results cleared.";
-        SetWindowTextW(g_status, g_statusFull.c_str());
-    }
-    g_procsStale = true;
-    const uint32_t sel = selectedPid();     /* the rest waits for the dropdown or the search box */
-    if (sel && !after.count(sel) && !SendMessageW(g_source, CB_GETDROPPEDSTATE, 0, 0)) syncProcs();
-}
 
-void pickFile() {
-    wchar_t buf[4096] = L"";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_main;
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = 4096;
-    ofn.lpstrFilter = L"All files\0*.*\0";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (::GetOpenFileNameW(&ofn)) setSourcePaths({std::filesystem::path(buf)});
+struct ReleaseShellObject {
+    void operator()(IUnknown* object) const { object->Release(); }
+};
+
+void pickFiles(bool folders) {
+    const auto failed = [] {
+        MessageBoxW(g_main, L"Could not open the selection. You can also drop files or folders on the window.",
+                    L"Choose source", MB_ICONWARNING);
+    };
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return failed();
+    std::unique_ptr<IFileOpenDialog, ReleaseShellObject> owner(dialog);
+    FILEOPENDIALOGOPTIONS flags = 0;
+    if (FAILED(dialog->GetOptions(&flags))) return failed();
+    flags |= FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT;
+    flags |= folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+    if (FAILED(dialog->SetOptions(flags))) return failed();
+    dialog->SetTitle(folders ? L"Choose folders" : L"Choose files or archives");
+    const HRESULT result = dialog->Show(g_main);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+    if (FAILED(result)) return failed();
+    IShellItemArray* items = nullptr;
+    if (FAILED(dialog->GetResults(&items))) return failed();
+    std::unique_ptr<IShellItemArray, ReleaseShellObject> selection(items);
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)) || !count) return failed();
+    std::vector<std::filesystem::path> paths;
+    for (DWORD i = 0; i < count; ++i) {
+        IShellItem* item = nullptr;
+        if (FAILED(items->GetItemAt(i, &item))) return failed();
+        std::unique_ptr<IShellItem, ReleaseShellObject> entry(item);
+        PWSTR path = nullptr;
+        if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return failed();
+        std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(path, CoTaskMemFree);
+        paths.emplace_back(path);
+    }
+    setSourcePaths(std::move(paths));
 }
 
 void setSourcePaths(std::vector<std::filesystem::path> paths) {
@@ -1711,7 +1427,7 @@ void applyResultFilter(bool rebuild = true) {
         g_baseHidden = 0;
         g_baseRows = ur::countFindings(ur::foldDuplicates(g_base));
         if (isChecked(g_ignoreChip) && !g_ignore.empty()) {     /* hidden counted in rows, like the rest of the status */
-            g_base = ur::filterIgnored(g_base, g_ignore);
+            g_base = ur::filterIgnored(g_base, g_ignore, nullptr, g_lastMode == ur::Mode::Urls);
             const std::size_t rows = ur::countFindings(ur::foldDuplicates(g_base));
             g_baseHidden = g_baseRows - rows;
             g_baseRows = rows;
@@ -1755,7 +1471,7 @@ void onDone(std::vector<ur::Group>* groups) {
     delete groups;
     ur::resolveDownloadHosts(g_lastResults);
     const bool complete = !g_cancelFlag && g_scanError.empty() && !g_scanDenied &&
-                          !g_scanDeniedFiles && !g_progress.skipped;
+                          !g_scanDeniedFiles && g_containerNotes.empty() && !g_progress.skipped;
     g_hasComparison = complete && g_comparison.matches(g_scanContext);
     g_newResults = g_hasComparison ? g_comparison.added(g_lastResults) : std::vector<ur::Group>{};
     g_liveDelta = g_hasComparison ? ur::compareSessions(g_previousComplete, g_lastResults) : ur::SessionDelta{};
@@ -1773,22 +1489,10 @@ void onDone(std::vector<ur::Group>* groups) {
                  g_elapsedMs.load() / 1000.0, g_cancelFlag ? L"  (stopped)" : L"");
     g_statusFull = msg;
     if (!g_scanError.empty()) g_statusFull = L"Scan failed: " + widen(g_scanError);
-    else if (!g_cancelFlag && !g_scanDenied && !g_scanDeniedFiles && !g_progress.skipped)
+    else if (!g_cancelFlag && !g_scanDenied && !g_scanDeniedFiles && g_containerNotes.empty() && !g_progress.skipped)
         g_statusFull = L"Done. " + g_statusFull;
     if (g_progress.skipped)
         g_statusFull += L" - " + std::to_wstring(g_progress.skipped.load()) + L" bytes unreadable/changed";
-    if (!g_scanPids.empty()) {
-        g_statusFull += L" - " + std::to_wstring(g_scanPids.size()) + L" processes";
-        if (g_scanTargetsDenied && !g_scanDenied)
-            g_statusFull += L", " + std::to_wstring(g_scanTargetsDenied.load()) + L" could not be opened";
-    }
-    if (!g_catchName.empty()) {
-        g_statusFull = g_catchCaught ? L"Caught " + std::to_wstring(g_catchCaught.load()) + L" x " + widen(g_catchName) +
-                                       L" in " + std::to_wstring(g_catchPasses.load()) + (g_catchPasses == 1 ? L" pass: " : L" passes: ") + std::to_wstring(shown) + L" results" +
-                                       (g_cancelFlag ? L"  (cancelled)" : L"")
-                                     : L"Nothing caught: " + widen(g_catchName) + L" did not start.";
-        g_catchName.clear();
-    }
     if (g_hasComparison) g_statusFull += L" - " + std::to_wstring(ur::countFindings(g_liveDelta.added)) +
         L" added, " + std::to_wstring(ur::countFindings(g_liveDelta.removed)) +
         L" removed, " + std::to_wstring(ur::countFindings(g_liveDelta.unchanged)) + L" unchanged";
@@ -1798,21 +1502,9 @@ void onDone(std::vector<ur::Group>* groups) {
         unsigned seconds = (unsigned)std::wcstoul(controlText(g_monitorInterval).c_str(), nullptr, 10);
         SetTimer(g_main, TIMER_MONITOR, std::clamp(seconds, 1u, 3600u) * 1000u, nullptr);
     }
-    if (g_scanDenied) {
-        if (g_scanNeedsElev && !g_elevated)
-            MessageBoxW(g_main, L"This process runs with higher rights. Close StringRipper and start it again "
-                                L"as administrator (right-click the exe, Run as administrator), then scan it again.",
-                        L"StringRipper", MB_OK | MB_ICONINFORMATION);
-        else
-            MessageBoxW(g_main, L"Could not open that process for reading.", L"StringRipper", MB_ICONWARNING);
-    } else if (g_scanDeniedFiles) {
-        if (!g_elevated)
-            MessageBoxW(g_main, L"Some of that could not be read. Close StringRipper and start it again "
-                                L"as administrator (right-click the exe, Run as administrator), then scan again.",
-                        L"StringRipper", MB_OK | MB_ICONINFORMATION);
-        else
-            MessageBoxW(g_main, L"Some of that could not be read, even as administrator.", L"StringRipper", MB_ICONWARNING);
-    }
+    if (!g_containerNotes.empty() && !g_cancelFlag)
+        MessageBoxW(g_main, widen(g_containerNotes).c_str(), L"Local containers", MB_OK | MB_ICONINFORMATION);
+    if (g_scanDeniedFiles) MessageBoxW(g_main, L"Some selected files could not be read.", L"StringRipper", MB_OK | MB_ICONWARNING);
 }
 
 /* URL and regex mode keep their own last results and filter; the inactive mode's wait here */
@@ -1855,21 +1547,9 @@ void showPresetMenu() {
     if (id == 1) showPresetEditor();
     else if (id >= 100 && id - 100 < (int)g_userPresets.size()) { applyUserPreset(g_userPresets[id - 100]); fillPresetPick(); }
 }
-void dumpSelected();
-void killSelected();
-void showProcInfo();
-void showProcessMenu() {
-    const bool has = shownPid() != 0;
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (has ? 0 : MF_GRAYED), ID_INFO, L"Info...");
-    AppendMenuW(menu, MF_STRING | (has && !g_scanning && !g_dumpThread.joinable() ? 0 : MF_GRAYED), ID_DUMP, L"Dump memory...");
-    AppendMenuW(menu, MF_STRING | (has && !g_scanning ? 0 : MF_GRAYED), ID_KILL, L"Kill...");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_REFRESH, L"Refresh list");
-    if (const int id = dropMenu(g_process, menu)) SendMessageW(g_main, WM_COMMAND, id, 0);
-}
 
 void doScan() {
+    if (!g_autoRipPaths.empty()) return;   // launch paths have their own pending scan
     KillTimer(g_main, TIMER_MONITOR);
     if (g_fileSelection.rangeEnd && g_fileSelection.rangeEnd <= g_fileSelection.rangeStart) {
         MessageBoxW(g_main, L"Range end must be greater than range start.", L"Settings", MB_ICONWARNING);
@@ -1886,43 +1566,18 @@ void doScan() {
     }
 
     uint32_t pid = 0;
-    std::string procName;
+    std::string procName, catchName;
     std::vector<uint32_t> pids;
     std::vector<std::filesystem::path> paths = g_chosenPaths;
-    if (paths.empty()) {
-        int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
-        if (sel >= 0 && sel < (int)g_procsView.size()) { pid = g_procsView[sel].pid; procName = g_procsView[sel].name; }
-    }
-    std::string catchName;
-    if (paths.empty() && isChecked(g_catch)) {
-        catchName = ur::presetTrim(narrow(controlText(g_search).c_str()));
-        if (catchName.empty()) catchName = procName;
-        if (catchName.empty()) {
-            SetWindowTextW(g_status, L"Catch on start: type the program's name (setup*.exe) or pick a process first.");
-            SetFocus(g_search);
-            return;
-        }
-        pid = 0;
-    }
-    if (pid && isChecked(g_allInst))
-        for (const auto& p : g_procsAll) if (_stricmp(p.name.c_str(), procName.c_str()) == 0) pids.push_back(p.pid);
-    if (pid && isChecked(g_tree)) {
-        const auto timed = ur::procSnapshot(true);
-        std::vector<uint32_t> roots = pids.empty() ? std::vector<uint32_t>{pid} : pids;
-        std::unordered_set<uint32_t> seen(pids.begin(), pids.end());
-        for (uint32_t r : roots) for (uint32_t c : ur::descendants(r, timed)) if (seen.insert(c).second) pids.push_back(c);
-    }
-    if (pids.size() < 2) pids.clear();
     if (!pid && paths.empty() && catchName.empty()) {
-        SetWindowTextW(g_status, L"Nothing to scan yet: type or pick a process, or drop files on the window.");
-        SetFocus(g_search);
+        SetWindowTextW(g_status, L"Choose a source or drop files on the window.");
+        SetFocus(g_file);
         return;
     }
 
     g_cancelFlag = false;
     g_scanGate.setPaused(false);
-    std::string source = !catchName.empty() ? "wait:" + lower(catchName) :
-                         pids.empty() ? "pid:" + std::to_string(pid) : "name:" + lower(procName);
+    std::string source = "files";
     if (!paths.empty()) {
         std::vector<std::string> names;
         for (const auto& p : paths) {
@@ -1940,6 +1595,7 @@ void doScan() {
     g_catchName = catchName; g_catchCaught = 0; g_catchPasses = 0;
     g_progress.reset();
     g_scanError.clear();
+    g_containerNotes.clear();
     g_outcome = Outcome::Idle;
     setScanningUi(true);
     SetWindowTextW(g_filter, L"");
@@ -1947,31 +1603,6 @@ void doScan() {
     SetTimer(g_main, TIMER_PROGRESS, 120, nullptr);
 
     const auto selection = g_fileSelection;
-    if (!catchName.empty()) {
-        const unsigned every = std::clamp((unsigned)std::wcstoul(controlText(g_monitorInterval).c_str(), nullptr, 10), 1u, 3600u);
-        const bool tree = isChecked(g_tree);
-        g_scanThread = std::thread([detector, catchName, every, tree]() {
-            auto* result = new std::vector<ur::Group>();
-            auto t0 = std::chrono::steady_clock::now();
-            try {
-                auto cancel = [] { return g_cancelFlag.load(); };
-                auto pause = [cancel] { g_scanGate.wait(cancel); };
-                auto run = ur::catchProcesses(*detector, catchName, every * 1000, tree, cancel,
-                    [](const ur::CatchRun& r) {
-                        g_catchCaught = r.caught.size(); g_catchPasses = r.passes;
-                        auto* p = new std::vector<ur::Group>(r.groups);
-                        if (!PostMessageW(g_main, WM_APP_PASS, 0, (LPARAM)p)) delete p;
-                    }, pause);
-                g_catchCaught = run.caught.size(); g_catchPasses = run.passes;
-                *result = std::move(run.groups);
-            } catch (const std::exception& e) { g_scanError = e.what(); }
-            catch (...) { g_scanError = "Unknown error"; }
-            g_elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            g_scanDenied = false; g_scanNeedsElev = false; g_scanDeniedFiles = false;
-            PostMessageW(g_main, WM_APP_DONE, 0, (LPARAM)result);
-        });
-        return;
-    }
     g_scanThread = std::thread([detector, pid, pids, paths, selection]() {
         auto* result = new std::vector<ur::Group>();
         bool denied = false, needsElev = false, fdenied = false;
@@ -1979,16 +1610,7 @@ void doScan() {
         try {
             auto cancel = [] { return g_cancelFlag.load(); };
             auto pause = [cancel] { g_scanGate.wait(cancel); };
-            ur::DriverLimits limits;
-            limits.rangeStart = selection.rangeStart; limits.rangeEnd = selection.rangeEnd;
-            if (!pids.empty()) {
-                auto scan = ur::scanProcesses(*detector, pids, true, cancel, &g_progress, limits, pause);
-                *result = std::move(scan.groups);
-                g_scanTargetsDenied = scan.denied;
-                denied = scan.opened == 0; needsElev = scan.needsElevation;
-            }
-            else if (pid) *result = ur::scanProcess(*detector, pid, cancel, denied, needsElev, &g_progress, limits, pause);
-            else *result = ur::scanPaths(*detector, paths, &fdenied, &g_progress, cancel, selection, pause);
+                *result = ur::scanPaths(*detector, paths, &fdenied, &g_progress, cancel, selection, pause, &g_containerNotes);
         } catch (const std::exception& e) { g_scanError = e.what(); }
         catch (...) { g_scanError = "Unknown error"; }
         g_elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2048,8 +1670,6 @@ std::filesystem::path appDataDir() {
             for (const wchar_t* n : db) adopt(here / (std::wstring(L"StringRipper.") + n), data / n, true);
         if (!old.empty() && !std::filesystem::exists(data / L"workspace.sqlite", ec))
             for (const wchar_t* n : db) adopt(old / n, data / n, !portable);
-        if (portable) adopt(here / L"StringRipper.update.ini", data / L"update.ini", true);
-        if (!old.empty()) adopt(old / L"update.ini", data / L"update.ini", !portable);
         for (const wchar_t* n : {L"regex-user-presets.ini", L"regex-user-presets.ini.bak"})
             adopt(here / n, data / n, portable);
         g_portable = portable;
@@ -2061,7 +1681,7 @@ std::filesystem::path dataFile(const wchar_t* name) { return appDataDir() / name
 std::filesystem::path workspaceDatabase() { return dataFile(L"workspace.sqlite"); }
 
 void ignoreCount() {     /* the chip says how many rules there are */
-    const auto n = std::count_if(g_ignoreLines.begin(), g_ignoreLines.end(), [](const std::string& l) { return !ur::UpdatePrefs::trim(l).empty(); });
+    const auto n = std::count_if(g_ignoreLines.begin(), g_ignoreLines.end(), [](const std::string& l) { return !ur::presetTrim(l).empty(); });
     SetWindowTextW(g_ignoreChip, n ? (L"Ignore list \u00B7 " + std::to_wstring(n)).c_str() : L"Ignore list");
     relayout(g_main);
 }
@@ -2152,7 +1772,7 @@ void wsRefresh() {
         SendMessageW(g_wsJobs, LB_ADDSTRING, 0, (LPARAM)widen(name).c_str());
     g_wsFavoriteIndex.clear();
     SendMessageW(g_wsFavorites, LB_RESETCONTENT, 0, 0);
-    for (const auto& kind : {"process", "path", "source"})
+    for (const auto& kind : {"path", "source"})
         for (const auto& target : db.favorites(kind)) {
             g_wsFavoriteIndex.emplace_back(kind, target);
             auto label = widen(std::string("[") + kind + "] " + target);
@@ -2225,8 +1845,7 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_lastResults.empty()) throw std::runtime_error("Scan first before saving a session");
                 auto name = narrow(controlText(g_wsName).c_str());
                 if (name.empty()) throw std::runtime_error("Enter a session name");
-                std::string source = g_resultsPid ? "pid " + std::to_string(g_resultsPid) : "files";
-                if (!g_resultsPids.empty()) { source = "pids"; for (uint32_t p : g_resultsPids) source += " " + std::to_string(p); }
+                std::string source = "files";
                 ur::SessionStore db(workspaceDatabase());
                 db.saveSession({0, name, source, "", g_lastResults}); wsRefresh();
             } else if (id == WS_OPEN_SESSION) {
@@ -2266,13 +1885,6 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 job.monitorSeconds = isChecked(g_monitor) ?
                     std::clamp((unsigned)std::wcstoul(controlText(g_monitorInterval).c_str(), nullptr, 10), 1u, 3600u) : 0;
                 job.sources = g_chosenPaths;
-                if (job.sources.empty()) {
-                    int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
-                    if (sel >= 0 && sel < (int)g_procsView.size()) {
-                        job.pid = g_procsView[sel].pid;
-                        job.processName = g_procsView[sel].name;
-                    }
-                }
                 if (!job.pid && job.sources.empty()) throw std::runtime_error("Choose a source first");
                 ur::SessionStore db(workspaceDatabase()); db.saveJob(job); wsRefresh();
             } else if (id == WS_RUN_JOB) {
@@ -2291,19 +1903,7 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 setChecked(g_monitor, job->monitorSeconds != 0);
                 SetWindowTextW(g_monitorInterval, std::to_wstring(job->monitorSeconds ? job->monitorSeconds : 5).c_str());
                 if (!job->sources.empty()) setSourcePaths(job->sources);
-                else if (!job->processName.empty()) {
-                    refreshProcesses();
-                    std::vector<std::pair<uint32_t, std::string>> active;
-                    for (const auto& process : g_procsAll) active.emplace_back(process.pid, process.name);
-                    const auto resolved = ur::resolveProcessJob(*job, active);
-                    if (!resolved)
-                        throw std::runtime_error("Process is not running: " + job->processName);
-                    g_chosenPaths.clear();
-                    SetWindowTextW(g_search, L""); applyProcFilter();
-                    if (!selectPid(*resolved)) throw std::runtime_error("Could not select process: " + job->processName);
-                } else if (job->pid) {
-                    throw std::runtime_error("Old process job has no process name; save it again");
-                } else throw std::runtime_error("Job has no source");
+                else throw std::runtime_error("Job has no source");
                 DestroyWindow(h);
                 PostMessageW(g_main, WM_COMMAND, ID_SCAN, 0);
             } else if (id == WS_ADD_FAVORITE) {
@@ -2315,10 +1915,7 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         db.setFavorite("path", text, true);
                     }
                 } else {
-                    int sel = (int)SendMessageW(g_source, CB_GETCURSEL, 0, 0);
-                    if (sel < 0 || sel >= (int)g_procsView.size())
-                        throw std::runtime_error("Choose a process or file source first");
-                    db.setFavorite("process", g_procsView[sel].name, true);
+                    throw std::runtime_error("Choose a file source first");
                 }
                 wsRefresh();
             } else if (id == WS_USE_FAVORITE || id == WS_REMOVE_FAVORITE) {
@@ -2329,15 +1926,6 @@ LRESULT CALLBACK WorkspaceProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (id == WS_REMOVE_FAVORITE) {
                     ur::SessionStore db(workspaceDatabase());
                     db.setFavorite(kind, target, false); wsRefresh();
-                } else if (kind == "process") {
-                    refreshProcesses();
-                    auto it = std::find_if(g_procsAll.begin(), g_procsAll.end(),
-                        [&](const fxchain::RipProcess& p) { return p.name == target; });
-                    if (it == g_procsAll.end()) throw std::runtime_error("Favorite process is not running");
-                    SetWindowTextW(g_search, L""); applyProcFilter();
-                    if (!selectPid(it->pid)) throw std::runtime_error("Could not select favorite process");
-                    g_chosenPaths.clear(); sourceChanged();
-                    DestroyWindow(h);
                 } else {
                     auto path = ur::pathFromUtf8(target);
                     if (!path || !std::filesystem::exists(*path)) throw std::runtime_error("Favorite path no longer exists");
@@ -2419,6 +2007,7 @@ void showDashboard() {
 
 enum : int { SS_INCLUDE = 6200, SS_EXCLUDE, SS_MIN, SS_MAX, SS_AFTER, SS_BEFORE,
              SS_START, SS_END, SS_APPLY, SS_CANCEL, SS_WORKERS, SS_BNAME, SS_BPATH, SS_BROWSE, SS_BMENU, SS_UPDATE, SS_CHECK };
+constexpr int kSettingsHeight = 526;
 HWND g_ss = nullptr, g_ssInclude, g_ssExclude, g_ssMin, g_ssMax, g_ssAfter, g_ssBefore,
      g_ssStart, g_ssEnd, g_ssWorkers, g_ssBName, g_ssBPath, g_ssBMenu, g_ssUpdate;
 std::wstring dateString(int64_t stamp) {
@@ -2488,12 +2077,8 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         for (HWND e : {g_ssInclude, g_ssExclude}) SendMessageW(e, EM_SETCUEBANNER, TRUE, (LPARAM)L"*.dll, *.exe");
         hint(L"Empty = no limit. The byte range stops before its end, 0x hex works too.", X, 436);
 
-        head(L"UPDATES", 478);
-        g_ssUpdate = peCtl(h, L"BUTTON", L"Check for a newer version on start", SS_UPDATE, BS_AUTOCHECKBOX, L, 500, 360, 24);
-        SendMessageW(g_ssUpdate, BM_SETCHECK, g_updatePrefs.autoCheck ? BST_CHECKED : BST_UNCHECKED, 0);
-        peCtl(h, L"BUTTON", L"Check now", SS_CHECK, BS_PUSHBUTTON, R - 104, 497, 104, 30);
-        peCtl(h, L"BUTTON", L"Apply", SS_APPLY, BS_DEFPUSHBUTTON, R - 218, 552, 104, 30);
-        peCtl(h, L"BUTTON", L"Cancel", SS_CANCEL, BS_PUSHBUTTON, R - 104, 552, 104, 30);
+        peCtl(h, L"BUTTON", L"Apply", SS_APPLY, BS_DEFPUSHBUTTON, R - 218, kSettingsHeight - 48, 104, 30);
+        peCtl(h, L"BUTTON", L"Cancel", SS_CANCEL, BS_PUSHBUTTON, R - 104, kSettingsHeight - 48, 104, 30);
         return 0;
     }
     case WM_NOTIFY: {
@@ -2504,7 +2089,6 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         if (LOWORD(wp) == SS_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
-        if (LOWORD(wp) == SS_CHECK) { startUpdateCheck(true); return 0; }
         if (LOWORD(wp) == SS_BROWSE) {
             wchar_t buf[4096] = L"";
             OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = h; ofn.lpstrFile = buf; ofn.nMaxFile = 4096;
@@ -2523,8 +2107,8 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 set.workers = workers.empty() ? 0 : (unsigned)std::strtoul(workers.c_str(), nullptr, 10);
                 if (!workers.empty() && (set.workers < 1 || set.workers > 64 || workers.find_first_not_of("0123456789") != std::string::npos))
                     throw std::invalid_argument("Workers must be 1 to 64, or empty for automatic");
-                set.browserName = ur::UpdatePrefs::trim(narrow(controlText(g_ssBName).c_str()));
-                set.browserPath = ur::UpdatePrefs::trim(narrow(controlText(g_ssBPath).c_str()));
+                set.browserName = ur::presetTrim(narrow(controlText(g_ssBName).c_str()));
+                set.browserPath = ur::presetTrim(narrow(controlText(g_ssBPath).c_str()));
                 if (set.browserPath.size() > 1 && set.browserPath.front() == '"' && set.browserPath.back() == '"')
                     set.browserPath = set.browserPath.substr(1, set.browserPath.size() - 2);
                 set.browserMenu = SendMessageW(g_ssBMenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -2546,8 +2130,6 @@ LRESULT CALLBACK ScanSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 g_settings = std::move(set);
                 g_settings.save(settingsPath());
                 ur::poolSetup().threads = g_settings.workers;
-                const bool check = SendMessageW(g_ssUpdate, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                if (check != g_updatePrefs.autoCheck) { g_updatePrefs.autoCheck = check; g_updatePrefs.save(updatePrefsPath()); }
                 layoutPanel();      /* the browser button may have come or gone */
                 SetWindowTextW(g_status, L"Settings applied");
                 DestroyWindow(h);
@@ -2575,7 +2157,7 @@ void showScanSettings() {
     wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = g_bgBrush; wc.lpszClassName = L"StringRipperScanSettings";
     RegisterClassExW(&wc);
-    RECT r{0, 0, S(640), S(600)};
+    RECT r{0, 0, S(640), S(kSettingsHeight)};
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     EnableWindow(g_main, FALSE);
     g_ss = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"Settings",
@@ -2848,46 +2430,15 @@ void showFindingDetails(ur::Finding f) {
         s += L"\r\n\r\nNamed captures:";
         for (const auto& [name, value] : f.captures) s += L"\r\n" + widen(name) + L": " + widen(value);
     }
-    if (auto t = ur::findJwt(f.value)) {
-        const int64_t now = (int64_t)std::time(nullptr);
-        s += L"\r\n\r\nTOKEN (JWT, signature not checked)";
-        if (t->hasExp) s += t->exp < now ? L"\r\n  EXPIRED   " + tokenTime(t->exp) + L"  (" + ago(now - t->exp) + L" ago)"
-                                         : L"\r\n  valid until " + tokenTime(t->exp) + L"  (" + ago(t->exp - now) + L" left)";
-        auto line = [&](const wchar_t* k, const std::string& v) { if (!v.empty()) s += L"\r\n  " + std::wstring(k) + widen(v); };
-        line(L"Issuer:    ", t->iss); line(L"Audience:  ", t->aud); line(L"Subject:   ", t->sub);
-        if (t->hasIat) s += L"\r\n  Issued:    " + tokenTime(t->iat);
-        if (t->hasNbf) s += L"\r\n  Not before:" + tokenTime(t->nbf);
-        line(L"Algorithm: ", t->alg); line(L"Type:      ", t->typ); line(L"Token id:  ", t->jti);
-        s += L"\r\n\r\nHeader:\r\n" + crlf(ur::prettyJson(t->header)) + L"\r\n\r\nPayload:\r\n" + crlf(ur::prettyJson(t->payload));
-    }
     showText(L"Finding details", s);
 }
 
-/* process info: path, parent, start, user, bitness, command line, environment */
-void showProcInfo() {
-    const uint32_t pid = shownPid();
-    if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Info", MB_ICONINFORMATION); return; }
-    const auto i = ur::procInfo(pid);
-    const std::wstring nr = L"not readable";
-    auto v = [&](const std::string& x) { return x.empty() ? nr : widen(x); };
-    std::wstring s = L"Name:        " + v(i.name) + L"\r\nPid:         " + std::to_wstring(pid) +
-        L"\r\nPath:        " + v(i.path) +
-        L"\r\nParent:      " + (i.parent ? (i.parentName.empty() ? L"pid " + std::to_wstring(i.parent) + L" (exited)"
-                                                                 : widen(i.parentName) + L" (pid " + std::to_wstring(i.parent) + L")") : L"none") +
-        L"\r\nStarted:     " + v(i.started) + L"\r\nUser:        " + v(i.user) +
-        L"\r\nBitness:     " + (i.bits ? std::to_wstring(i.bits) + L"-bit" : nr) +
-        L"\r\n\r\nCommand line:\r\n" + v(i.cmdline) +
-        L"\r\n\r\nEnvironment (" + (i.env.empty() ? nr : std::to_wstring(i.env.size()) + L" variables") + L"):";
-    for (const auto& e : i.env) s += L"\r\n" + widen(e);
-    if (!i.opened) s += L"\r\n\r\nWindows does not let this user open the process; start StringRipper as administrator for more.";
-    showText(widen(i.name.empty() ? "pid " + std::to_string(pid) : i.name) + L" (pid " + std::to_wstring(pid) + L")", s, 720, 620);
-}
 
 /* byte inspector: offsets, hex and ASCII in three panes that scroll together,
    so a selection in one pane copies (or drags) only that pane's text. Starts
    with 4 KiB around the hit and grows 4 KiB at a time in either direction. */
-enum : int { IN_EARLIER = 6400, IN_LATER, IN_INFO };
-struct Inspect { bool file = false; std::filesystem::path path; uint32_t pid = 0; uint64_t start = 0, hit = 0; std::vector<uint8_t> bytes; };
+enum : int { IN_EARLIER = 6400, IN_LATER, IN_INFO, IN_CHARSET };
+struct Inspect { int charset = 0; bool file = false; std::filesystem::path path; uint32_t pid = 0; uint64_t start = 0, hit = 0; std::vector<uint8_t> bytes; };
 Inspect g_ins;
 HWND g_inspector = nullptr, g_insPane[3]{}, g_insInfo = nullptr;
 bool g_insSyncing = false;
@@ -2899,8 +2450,6 @@ std::size_t inspectRead(uint64_t at, uint8_t* out, std::size_t n) {
         std::ifstream in(g_ins.path, std::ios::binary);
         if (in) { in.seekg((std::streamoff)at); in.read((char*)out, (std::streamsize)n); got = (std::size_t)std::max<std::streamsize>(0, in.gcount()); }
     } else if (g_ins.pid) {
-        fxchain::RipStats stats; fxchain::RipTargetInfo info;
-        fxchain::ripBackend().withReader(g_ins.pid, stats, info, [&](fxchain::IMemoryReader& r) { got = r.read(at, out, n).bytesRead; });
     }
     return got;
 }
@@ -2939,6 +2488,7 @@ void inspectMark(HWND pane, long from, long to) {
 void inspectAlign(int top);
 void inspectRender(int top) {
     std::wstring off, hex, asc;
+    const bool paired = g_ins.file && g_ins.charset;
     const std::size_t n = g_ins.bytes.size();
     int hitLine = -1;
     for (std::size_t i = 0; i < n; i += 16) {
@@ -2952,6 +2502,11 @@ void inspectRender(int top) {
             const uint8_t c = g_ins.bytes[i + j];
             asc += (c >= 32 && c <= 126) ? wchar_t(c) : L'.';
         }
+        if (paired) {
+            asc.append(18 - std::min<std::size_t>(16, n - i), L' ');
+            for (std::size_t j = 0; j < 16 && i + j < n; ++j)
+                asc += ur::petscii(g_ins.bytes[i + j], g_ins.charset == 2);
+        }
     }
     const std::wstring* texts[3] = {&off, &hex, &asc};
     for (int k = 0; k < 3; ++k) {
@@ -2964,10 +2519,11 @@ void inspectRender(int top) {
         const long col = long(g_ins.hit - (g_ins.start + uint64_t(hitLine) * 16));
         /* every line before the hit is full: 12+1, 47+1 and 16+1 characters; EM_LINEINDEX
            is no help here, rich edit lays the new text out later and answers -1 */
-        const long l0 = hitLine * 13L, l1 = hitLine * 48L, l2 = hitLine * 17L;
+        const long l0 = hitLine * 13L, l1 = hitLine * 48L, l2 = hitLine * (paired ? 35L : 17L);
         inspectMark(g_insPane[0], l0, l0 + 12);
         inspectMark(g_insPane[1], l1 + col * 3, l1 + col * 3 + 2);
         inspectMark(g_insPane[2], l2 + col, l2 + col + 1);
+        if (paired) inspectMark(g_insPane[2], l2 + col + 18, l2 + col + 19);
     }
     inspectAlign(std::max(0, top));
     RedrawWindow(g_inspector ? g_inspector : GetParent(g_insPane[0]), nullptr, nullptr,
@@ -3011,7 +2567,7 @@ LRESULT CALLBACK InspectorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SIZE ch{}; GetTextExtentPoint32W(dc, L"0", 1, &ch);
         SelectObject(dc, of); ReleaseDC(h, dc);
         const int x0 = S(14), y0 = S(44), hgt = S(470), pad = S(10);
-        const int w[3] = { ch.cx * 13 + pad, ch.cx * 48 + pad, ch.cx * 17 + pad + GetSystemMetrics(SM_CXVSCROLL) };
+        const int w[3] = { ch.cx * 13 + pad, ch.cx * 48 + pad, ch.cx * (g_ins.file ? 35 : 17) + pad + GetSystemMetrics(SM_CXVSCROLL) };
         g_insInfo = peCtl(h, L"STATIC", L"", IN_INFO, 0, 14, 12, 760, 24);
         int x = x0;
         for (int k = 0; k < 3; ++k) {
@@ -3034,6 +2590,16 @@ LRESULT CALLBACK InspectorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         x0, by, S(170), S(30), h, (HMENU)(INT_PTR)IN_EARLIER, nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Load later 4 KiB", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                         x0 + S(180), by, S(170), S(30), h, (HMENU)(INT_PTR)IN_LATER, nullptr, nullptr);
+        if (g_ins.file) {
+            g_ins.charset = 0;
+            HWND combo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                x0 + S(360), by, cr.right - 2*x0 - S(480), S(140),
+                h, (HMENU)(INT_PTR)IN_CHARSET, nullptr, nullptr);
+            for (auto name : {L"ASCII", L"ASCII + PETSCII A/graphics", L"ASCII + PETSCII a/A"})
+                SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)name);
+            SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        }
         CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                         cr.right - x0 - S(110), by, S(110), S(30), h, (HMENU)(INT_PTR)IDCANCEL, nullptr, nullptr);
         for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
@@ -3045,6 +2611,11 @@ LRESULT CALLBACK InspectorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        if (g_ins.file && LOWORD(wp) == IN_CHARSET && HIWORD(wp) == CBN_SELCHANGE) {
+            g_ins.charset = int(SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0));
+            inspectRender(int(SendMessageW(g_insPane[2], EM_GETFIRSTVISIBLELINE, 0, 0)));
+            return 0;
+        }
         if (LOWORD(wp) == IN_EARLIER || LOWORD(wp) == IN_LATER) {
             const int top = (int)SendMessageW(g_insPane[2], EM_GETFIRSTVISIBLELINE, 0, 0);
             if (LOWORD(wp) == IN_EARLIER) {
@@ -3077,7 +2648,7 @@ void showOffsetInspector() {
     HDC dc = GetDC(g_main); HFONT of = (HFONT)SelectObject(dc, g_fontMono);
     SIZE ch{}; GetTextExtentPoint32W(dc, L"0", 1, &ch);
     SelectObject(dc, of); ReleaseDC(g_main, dc);
-    const int width = S(14) * 2 + ch.cx * (13 + 48 + 17) + S(10) * 3 + GetSystemMetrics(SM_CXVSCROLL) + S(12);
+    const int width = S(14) * 2 + ch.cx * (13 + 48 + (g_ins.file ? 35 : 17)) + S(10) * 3 + GetSystemMetrics(SM_CXVSCROLL) + S(12);
     RECT r{0, 0, std::max<int>(width, S(640)), S(570)};
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME);
     EnableWindow(g_main, FALSE);
@@ -3088,21 +2659,11 @@ void showOffsetInspector() {
     ShowWindow(g_inspector, SW_SHOW); UpdateWindow(g_inspector);
     inspectRender(int((g_ins.hit - g_ins.start) / 16) - 8);     /* after showing: marks set during WM_CREATE do not stick */
 }
-/* a process finding's pid: "(pid N)" in its source when several were scanned,
-   and only while that process is still part of the shown results */
-uint32_t findingPid(const ur::Finding& f) {
-    auto at = f.source.find(" (pid ");
-    if (at == std::string::npos) return g_resultsPid;
-    const auto pid = uint32_t(std::strtoul(f.source.c_str() + at + 6, nullptr, 10));
-    return std::find(g_resultsPids.begin(), g_resultsPids.end(), pid) != g_resultsPids.end() ? pid : 0;
-}
-
 void inspectOffset(const ur::Finding& f, bool file) {
-    if (!f.hasOffset || g_inspector) return;
+    if (!file || !f.hasOffset || g_inspector) return;
     g_ins = Inspect{};
     g_ins.file = file;
     if (file) { const auto path = ur::pathFromUtf8(f.source); if (path) g_ins.path = *path; }
-    else g_ins.pid = findingPid(f);
     g_ins.hit = f.offset;
     g_ins.start = (f.offset > kInspectStep / 2 ? f.offset - kInspectStep / 2 : 0) & ~uint64_t(15);
     std::vector<uint8_t> buf(kInspectStep);
@@ -3125,7 +2686,6 @@ Origin originOf(const ur::Finding& f) {
     Origin o; std::error_code ec;
     const auto path = ur::pathFromUtf8(f.source);
     if (path && std::filesystem::is_regular_file(*path, ec)) { o.file = true; o.path = *path; }
-    else o.pid = findingPid(f);
     return o;
 }
 /* 0: no "Open in ...", 1: its program is missing, 2: ready */
@@ -3170,10 +2730,10 @@ void showFindingMenu(ur::Finding f) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 1, L"Details and context");
     const Origin from = originOf(f);
-    const std::string process = from.pid ? fxchain::ripBackend().processName(from.pid) : std::string{};
+    const std::string process;
     if (from.file) AppendMenuW(menu, MF_STRING, 2, L"Open source file");
     if (f.hasOffset && (from.file || from.pid)) AppendMenuW(menu, MF_STRING, 4, L"Inspect bytes at offset");
-    AppendMenuW(menu, MF_STRING, 3, process.empty() ? L"Favorite source" : L"Favorite process");
+    AppendMenuW(menu, MF_STRING, 3, L"Favorite source");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ignoreItems(menu, f);
     POINT p; GetCursorPos(&p);
@@ -3186,9 +2746,8 @@ void showFindingMenu(ur::Finding f) {
     else if (chosen == 4) inspectOffset(f, from.file);
     else if (chosen == 3) {
         try { ur::SessionStore db(workspaceDatabase());
-              if (!process.empty()) db.setFavorite("process", process, true);
-              else db.setFavorite("source", f.source, true);
-              SetWindowTextW(g_status, process.empty() ? L"Source added to favorites" : L"Process added to favorites"); }
+              db.setFavorite("source", f.source, true);
+              SetWindowTextW(g_status, L"Source added to favorites"); }
         catch (const std::exception& e) { MessageBoxW(g_main, widen(e.what()).c_str(), L"Favorite", MB_ICONERROR); }
     }
     else ignoreChosen(chosen, f);
@@ -3267,26 +2826,6 @@ int drawDetail(HDC dc, int w, int y, bool draw) {
         return y;
     }
     const ur::Finding& f = g_detail.f;
-    if (auto t = ur::findJwt(f.value)) {
-        const int64_t now = (int64_t)std::time(nullptr);
-        const bool old = t->hasExp && t->exp < now;
-        const std::wstring state = !t->hasExp ? L"no expiry" : old ? L"expired " + ago(now - t->exp) + L" ago" : L"valid, " + ago(t->exp - now) + L" left";
-        Facts fs;
-        auto add = [&](const wchar_t* k, const std::string& v) { if (!v.empty()) fs.emplace_back(k, widen(v)); };
-        add(L"Issuer", t->iss); add(L"Audience", t->aud); add(L"Subject", t->sub);
-        if (t->hasIat) fs.emplace_back(L"Issued", tokenTime(t->iat));
-        if (t->hasNbf) fs.emplace_back(L"Not before", tokenTime(t->nbf));
-        if (t->hasExp) fs.emplace_back(L"Expires", tokenTime(t->exp));
-        add(L"Algorithm", t->alg);
-        fs.emplace_back(L"Signature", L"not checked");
-        caption(L"TOKEN");
-        card(kCard, [&](int top, bool d) {
-            const Ink k = !t->hasExp ? encInk(ur::Enc::Ascii) : old ? Ink{RGB(0x44, 0x1F, 0x26), RGB(0xFF, 0xB4, 0xB4)} : encInk(ur::Enc::Inflated);
-            RECT chip{pad, top, pad + textW(state.c_str(), g_fontUi) + S(16), top + S(20)};
-            if (d) { roundRect(dc, chip, S(12), k.fill, k.fill); inkText(dc, state.c_str(), chip, g_fontUi, k.ink, DT_SINGLELINE | DT_CENTER | DT_VCENTER); }
-            return S(28) + facts(fs, top + S(28), d);
-        });
-    }
     Facts fs;
     const std::string host = ur::detail::urlHost(f.value);
     if (!host.empty()) {
@@ -3537,7 +3076,7 @@ void layout(int cw, int ch) {
 
     /* command bar: source, file, process, mode, scan */
     const int tall = S(40), scanW = S(168), top = S(14);
-    const int fw = textW(g_file, g_fontUi) + S(28), pw = textW(g_process, g_fontUi) + S(40);
+    const int fw = textW(g_file, g_fontUi) + S(28);
     const int mw1 = textW(g_modeUrl, g_fontUi) + S(30), mw2 = textW(g_modeRegex, g_fontUi) + S(30), in = S(3);
     int x = right - scanW;
     MoveWindow(g_scan, x, top, scanW, tall, TRUE);
@@ -3548,16 +3087,12 @@ void layout(int cw, int ch) {
     g_segRect = { x, by, x + mw1 + mw2 + in * 3, by + bh };
     MoveWindow(g_modeUrl, x + in, by + in, mw1, bh - in * 2, TRUE);
     MoveWindow(g_modeRegex, x + in * 2 + mw1, by + in, mw2, bh - in * 2, TRUE);
-    x -= sp + pw; MoveWindow(g_process, x, by, pw, bh, TRUE);
+    const int folderW = textW(g_folder, g_fontUi) + S(28);
+    x -= sp + folderW; MoveWindow(g_folder, x, by, folderW, bh, TRUE);
     x -= sp + fw; MoveWindow(g_file, x, by, fw, bh, TRUE);
     g_fields[F_SOURCE] = { m, top, x - sp, top + tall };
     const RECT& src = g_fields[F_SOURCE];
-    const int typeW = std::clamp<int>((src.right - src.left) / 3, S(150), S(220)), eh = S(20);
-    MoveWindow(g_search, src.left + S(36), top + (tall - eh) / 2, typeW - S(44), eh, TRUE);
-    SendMessageW(g_source, CB_SETITEMHEIGHT, (WPARAM)-1, S(24));
-    MoveWindow(g_source, src.left + typeW + S(8), top + S(5), src.right - src.left - typeW - S(16), S(420), TRUE);    /* 420 = list height */
-    RECT c; GetWindowRect(g_source, &c);
-    SetWindowPos(g_source, nullptr, src.left + typeW + S(8), top + (tall - (c.bottom - c.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    MoveWindow(g_source, src.left + S(42), top + S(5), std::max<int>(0, src.right - src.left - S(56)), tall - S(10), TRUE);
 
     /* chip rows, wrapping */
     int y = top + tall + S(12);
@@ -3588,8 +3123,6 @@ void layout(int cw, int ch) {
         MoveWindow(g_custom, x + S(11), y + S(5), g_fields[F_CUSTOM].right - x - S(22), rh - S(7), TRUE);
         x = m; y += rh + S(10); sepLast = false;
     }
-    label(L"SCOPE", g_allInst);
-    for (HWND h : {g_allInst, g_tree, g_catch}) chip(h);
     const int live = textW(g_monitor, g_fontUi) + S(22), secs = S(54);
     room(live + S(4) + secs);
     MoveWindow(g_monitor, x, y, live, rh, TRUE); x += live + S(4);
@@ -3703,11 +3236,11 @@ void drawMiddle(HDC dc) {
         g.DrawPath(&pen, &p);
     }
     inkText(dc, L"Drop files or folders anywhere", {x, y + S(26), x + w, y + S(58)}, g_fontBig, kText, mid);
-    inkText(dc, L"or choose a running process above. Nothing leaves this computer.", {x, y + S(64), x + w, y + S(90)}, g_fontBold, kText2, mid);
+    inkText(dc, L"or use the file picker above. Nothing leaves this computer.", {x, y + S(64), x + w, y + S(90)}, g_fontBold, kText2, mid);
     y += dropH + gap;
     const wchar_t* cards[3][2] = {
-        {L"Pick a source", L"A running process, every instance of it, the programs it starts, a file, a folder or a memory dump."},
-        {L"Say what to find", L"URLs, or regex with ready patterns: e-mail, IPs, GUIDs, API keys, tokens, paths, downloads, and your own."},
+        {L"Pick a source", L"Select a file, folder or archive. Drop several paths to search them together."},
+        {L"Say what to find", L"Choose URLs or a regular expression. Select the encodings you need and press Scan."},
         {L"Work with the hits", L"Filter, group by site, copy one or all, open in your own browser, export, compare with the last scan."}};
     const int one = (w - gap * 2) / 3;
     for (int i = 0; i < 3; ++i) {
@@ -3773,7 +3306,7 @@ void drawMain(HDC dc, const RECT& all) {
         inkText(dc, L"DETAILS", {g_panel.left + S(16), g_panel.top + S(10), g_panel.right, g_panel.top + S(34)}, g_fontHdr, kText3, DT_SINGLELINE | DT_VCENTER, S(1));
         if (g_detail.has) wrapText(dc, g_valueRect.left, g_valueRect.top, g_valueRect.right - g_valueRect.left, detailValue(),
                                    g_fontList, kText, S(19), 5, true);
-        else inkText(dc, L"Select a result to see where it was found, the text around it and decoded tokens.", g_valueRect, g_fontUi, kText3, DT_WORDBREAK);
+        else inkText(dc, L"Select a result to see its value and source.", g_valueRect, g_fontUi, kText3, DT_WORDBREAK);
     }
 
     const COLORREF dot = g_scanning ? kWarn : g_outcome == Outcome::Done ? kGood : g_outcome == Outcome::Failed ? kBad : kText3;
@@ -3791,7 +3324,6 @@ void applyFonts() {
     ListView_SetImageList(g_results, fresh, LVSIL_SMALL);
     if (rows) ImageList_Destroy(rows);
     rows = fresh;
-    SendMessageW(g_source, CB_SETITEMHEIGHT, 0, S(26));
 }
 
 void relayout(HWND hwnd) {
@@ -3802,146 +3334,7 @@ void relayout(HWND hwnd) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
-/*--- auto-update ---*/
-static const wchar_t* kUpdateManifestUrl =
-    L"https://github.com/akustikrausch/StringRipper/releases/latest/download/latest.json";
-static const wchar_t* kReleasesPageUrl =
-    L"https://github.com/akustikrausch/StringRipper/releases/latest";
-std::filesystem::path g_updateDownloadPath;
-std::atomic_bool g_updateCancel{false};
 
-static std::wstring updateUserAgent() { return L"StringRipper/" + widen(STRINGRIPPER_VERSION); }
-static void postUpdateError(const std::wstring& m) {
-    PostMessageW(g_main, WM_APP_UPDATE_DONE, 0, (LPARAM)_wcsdup(m.c_str()));
-}
-static void updateProgress(long long got, long long total, void*) {
-    int pct = total > 0 ? (int)(got * 100 / total) : 0;
-    PostMessageW(g_main, WM_APP_UPDATE_PROGRESS, (WPARAM)pct, 0);
-}
-
-// Worker: fetch latest.json, decide. Only PostMessages back to the UI thread.
-void runUpdateCheck(bool manual) {
-    std::string json, err;
-    if (!ur::httpGet(kUpdateManifestUrl, json, &err, 1 << 20, updateUserAgent(), nullptr, nullptr, &g_updateCancel)) {
-        if (manual) postUpdateError(widen(err.empty() ? "update check failed" : err));
-        return;
-    }
-    ur::UpdateInfo info;
-    if (!ur::parseManifest(json, info)) { if (manual) postUpdateError(L"malformed update manifest"); return; }
-
-    const std::string cur = STRINGRIPPER_VERSION;
-    if (!ur::isNewerVersion(info.version, cur)) {
-        if (manual) PostMessageW(g_main, WM_APP_UPDATE_UPTODATE, 0, 0);
-        return;
-    }
-    // minVersion gate: too old to jump straight to the new build.
-    if (!info.minVersion.empty() && info.minVersion != cur && ur::isNewerVersion(info.minVersion, cur)) {
-        if (manual) postUpdateError(L"a newer version exists but needs a manual reinstall");
-        return;
-    }
-    // No usable installer entry -> manual download only (open the release page).
-    bool hashOk = info.sha256.size() == 64;
-    for (char c : info.sha256) if (!isxdigit((unsigned char)c)) hashOk = false;
-    if (info.url.empty() || !hashOk) {
-        // Newer version exists but the manifest carries no verifiable installer.
-        // Only nag on a manual check; a silent auto-check stays silent.
-        if (manual) { info.url.clear(); g_update = info;
-            PostMessageW(g_main, WM_APP_UPDATE_FOUND, 1, (LPARAM)2 /*manual-only*/); }
-        return;
-    }
-    if (!manual && info.version == g_updatePrefs.skipped) return;   // user skipped this one
-
-    g_update = info;
-    // Persist the snapshot (mirrors FXChainPlayer's cached-update replay).
-    g_updatePrefs.cachedVersion = info.version; g_updatePrefs.cachedUrl = info.url;
-    g_updatePrefs.cachedSha256 = info.sha256; g_updatePrefs.cachedSize = info.size;
-    g_updatePrefs.cachedChangelog = info.changelog;
-    g_updatePrefs.save(updatePrefsPath());
-    PostMessageW(g_main, WM_APP_UPDATE_FOUND, (WPARAM)(manual ? 1 : 0), 0);
-}
-
-// Worker: download the verified asset to a temp file next to the workspace DB
-// (never beside the exe, so a stray write can't clobber the presets ini).
-void runUpdateDownload() {
-    std::string bytes, err;
-    if (!ur::httpGet(widen(g_update.url), bytes, &err, 500LL << 20, updateUserAgent(),
-                     updateProgress, nullptr, &g_updateCancel)) {
-        postUpdateError(widen(err.empty() ? "download failed" : err));
-        return;
-    }
-    std::string want = g_update.sha256;
-    for (char& c : want) c = (char)tolower((unsigned char)c);
-    if (ur::sha256Hex(bytes.data(), bytes.size()) != want) {
-        postUpdateError(L"the downloaded file is corrupt (checksum mismatch)");
-        return;
-    }
-    std::filesystem::path tmp = appDataDir() / (L"StringRipper-" + widen(g_update.version) + L".exe.download");
-    { std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      out.write(bytes.data(), (std::streamsize)bytes.size());
-      if (!out) { postUpdateError(L"could not save the downloaded update"); return; } }
-    g_updateDownloadPath = tmp;
-    PostMessageW(g_main, WM_APP_UPDATE_DONE, 1, 0);
-}
-
-void startUpdateCheck(bool manual) {
-    bool expected = false;
-    if (!g_updateBusy.compare_exchange_strong(expected, true)) return;
-    g_updateManual = manual;
-    if (g_updateThread.joinable()) g_updateThread.join();
-    g_updateCancel = false;
-    g_updateThread = std::thread([manual]{ runUpdateCheck(manual); g_updateBusy = false; });
-}
-void startUpdateDownload() {
-    bool expected = false;
-    if (!g_updateBusy.compare_exchange_strong(expected, true)) return;
-    g_updateManual = true;
-    if (g_updateThread.joinable()) g_updateThread.join();
-    g_updateCancel = false;
-    g_updateThread = std::thread([]{ runUpdateDownload(); g_updateBusy = false; });
-}
-
-/* the selected process as a full-memory minidump, written off the UI thread */
-void dumpSelected() {
-    const uint32_t pid = shownPid();
-    if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Dump", MB_ICONINFORMATION); return; }
-    if (pid == GetCurrentProcessId()) { MessageBoxW(g_main, L"StringRipper cannot dump itself.", L"Dump", MB_ICONINFORMATION); return; }
-    if (g_dumpThread.joinable()) return;
-    std::wstring name = widen(fxchain::ripBackend().processName(pid));
-    if (name.empty()) name = L"process";
-    wchar_t file[MAX_PATH]{};
-    _snwprintf_s(file, _TRUNCATE, L"%s-%u.dmp", std::filesystem::path(name).stem().c_str(), pid);
-    OPENFILENAMEW ofn{ sizeof(ofn) };
-    ofn.hwndOwner = g_main; ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrFilter = L"Minidump (*.dmp)\0*.dmp\0All files\0*.*\0"; ofn.lpstrDefExt = L"dmp";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetSaveFileNameW(&ofn)) return;
-    g_dumpPath = file;
-    SetWindowTextW(g_status, (L"Writing dump of " + name + L"...").c_str());
-    g_dumpThread = std::thread([pid, path = g_dumpPath] {
-        DWORD err = 0; BOOL ok = FALSE;
-        HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-        if (!proc) err = GetLastError();
-        else {
-            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (f == INVALID_HANDLE_VALUE) err = GetLastError();
-            else {
-                MINIDUMP_CALLBACK_INFORMATION cb{};
-                cb.CallbackRoutine = [](PVOID, PMINIDUMP_CALLBACK_INPUT in, PMINIDUMP_CALLBACK_OUTPUT out) -> BOOL {
-                    if (in && out && in->CallbackType == CancelCallback) { out->Cancel = g_closing.load(); out->CheckCancel = TRUE; }
-                    return TRUE;    /* closing the window stops a long dump */
-                };
-                ok = MiniDumpWriteDump(proc, pid, f, (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo |
-                                       MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules), nullptr, nullptr, &cb);
-                if (!ok) err = GetLastError();
-                CloseHandle(f);
-                if (!ok) DeleteFileW(path.c_str());
-            }
-            CloseHandle(proc);
-        }
-        PostMessageW(g_main, WM_APP_DUMP_DONE, ok ? 1 : 0, (LPARAM)err);
-    });
-}
-/* load meter: whole-system CPU from the system times, GPU = busiest engine type over all processes */
 ULONGLONG ft64(const FILETIME& f) { return (ULONGLONG(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
 void sampleLoad() {
     FILETIME i, k, u, c, e, pk, pu;
@@ -3961,7 +3354,6 @@ void sampleLoad() {
     }
     g_load.gpu = g_load.gpuNow;
 }
-/* GPU like Task Manager: sum each engine over all processes, show the busiest engine. Own thread, PDH can be slow */
 void gpuLoop() {
     PDH_HQUERY q = nullptr; PDH_HCOUNTER c = nullptr;
     if (PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS) return;
@@ -4041,37 +3433,6 @@ void drawLoad(HDC dc) {
     SelectObject(dc, of);
 }
 
-void killSelected() {
-    const uint32_t pid = shownPid();
-    if (!pid) { MessageBoxW(g_main, L"Choose a process first.", L"Kill", MB_ICONINFORMATION); return; }
-    if (pid == GetCurrentProcessId()) { MessageBoxW(g_main, L"That is StringRipper itself.", L"Kill", MB_ICONINFORMATION); return; }
-    std::wstring name = widen(fxchain::ripBackend().processName(pid));
-    /* one handle from the check to the kill, so a reused pid can't slip in while the dialogs are open */
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    const DWORD openErr = h ? 0 : GetLastError();
-    const int level = ur::systemProcessLevel(pid, name, h);
-    struct Closer { HANDLE& h; ~Closer() { if (h) CloseHandle(h); } } closer{h};
-    if (level == 2) {
-        MessageBoxW(g_main, (name + L" (pid " + std::to_wstring(pid) + L") is a Windows system process.\r\n\r\n"
-            L"Ending it would crash or shut down Windows, so StringRipper does not do that.").c_str(), L"Kill process", MB_ICONSTOP);
-        return;
-    }
-    std::wstring ask = L"End " + name + L" (pid " + std::to_wstring(pid) + L")?\r\n\r\nUnsaved work in that program is lost.";
-    if (MessageBoxW(g_main, ask.c_str(), L"Kill process", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
-    if (level == 1 && MessageBoxW(g_main, (name + L" belongs to Windows or runs as a service.\r\n\r\n"
-            L"Ending it can make Windows unstable, freeze the desktop or log you off. End it anyway?").c_str(),
-            L"Kill system process", MB_YESNO | MB_ICONSTOP | MB_DEFBUTTON2) != IDYES) return;
-    if (!h || !TerminateProcess(h, 1)) {
-        const DWORD err = h ? GetLastError() : openErr;
-        std::wstring why = L"Could not end " + name + L" (error " + std::to_wstring(err) + L").";
-        if (err == ERROR_ACCESS_DENIED && !g_elevated) why += L"\r\n\r\nIt runs with higher rights: start StringRipper as administrator.";
-        MessageBoxW(g_main, why.c_str(), L"Kill process", MB_ICONWARNING);
-        return;
-    }
-    WaitForSingleObject(h, 3000);
-    autoRefreshProcs();
-    SetWindowTextW(g_status, (L"Ended " + name + L" (pid " + std::to_wstring(pid) + L").").c_str());
-}
 
 /* what the short names mean, on hover */
 void chipTips(HWND main) {
@@ -4081,16 +3442,11 @@ void chipTips(HWND main) {
     SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, S(380));
     SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
     const std::pair<HWND, const wchar_t*> all[] = {
-        {g_search, L"Filters the running processes by name. With Catch on start: the name to wait for, * and ? allowed."},
-        {g_process, L"Info, memory dump and kill for the chosen process, and refresh of the list."},
         {g_modeUrl, L"Finds http, https, ftp, ws, wss, rtsp, rtmp and udp links, grouped by host."},
         {g_modeRegex, L"Ready patterns, your own regex and saved presets."},
         {g_presets, L"Your saved patterns, and the editor for them."},
-        {g_allInst, L"Scan every running process with the same name."},
-        {g_tree, L"Also scan the processes it started, and theirs."},
-        {g_catch, L"Wait until a program with this name starts, then scan it again and again until it exits."},
         {g_monitor, L"Scan again every few seconds. New only shows what was added since the scan before."},
-        {g_monitorInterval, L"Seconds between two scans, for Live and Catch on start."},
+        {g_monitorInterval, L"Seconds to wait between scans."},
         {g_ascii, L"Plain text: ASCII, ANSI and UTF-8."},
         {g_utf16, L"Two-byte text, as Windows programs keep it."},
         {g_b64, L"Text packed as Base64."},
@@ -4129,14 +3485,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         darkMenus();
         g_search = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_SEARCH, nullptr, nullptr);
-        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Process name");
-        g_source = CreateWindowExW(0, L"COMBOBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+        g_source = CreateWindowExW(0, L"STATIC", L"Drop files or folders here",
+            WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX,
             0, 0, 0, 0, hwnd, (HMENU)ID_SOURCE, nullptr, nullptr);
-        SetWindowTheme(g_source, L"DarkMode_CFD", nullptr);
-        roundDrop(g_source, F_SOURCE);
-        g_file = mkPush(hwnd, L"File or folder", ID_FILE);
-        g_process = mkPush(hwnd, L"Process", ID_PROCESS);
+        g_file = mkPush(hwnd, L"Files...", ID_FILE);
+        g_folder = mkPush(hwnd, L"Folders...", ID_FOLDER);
         g_modeUrl = mkButton(hwnd, L"URLs", ID_MODE_URL, BS_OWNERDRAW | WS_GROUP);
         g_modeRegex = mkButton(hwnd, L"Regex", ID_MODE_REGEX, BS_OWNERDRAW);
         setChecked(g_modeUrl, true);
@@ -4248,7 +3601,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowPos(hwnd, nullptr, mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2,
                      mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2, ww, wh, SWP_NOZORDER);
 
-        refreshProcesses();
+        for (auto h : {g_process, g_search, g_allInst, g_tree, g_catch}) ShowWindow(h, SW_HIDE);
         updateModeVisibility();
         g_presetPath = presetFilePath();
         std::error_code presetEc;
@@ -4270,15 +3623,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         fillPresetPick();
         RegisterDragDrop(g_filter, &g_filterDrop);
-        SetTimer(hwnd, TIMER_PROCS, 2000, nullptr);
         startLoad(hwnd);
-        if (g_autoRipPid) {
-            selectPid(g_autoRipPid);
-            PostMessageW(hwnd, WM_COMMAND, ID_SCAN, 0);
-        } else if (!g_autoRipPaths.empty()) {
-            setSourcePaths(g_autoRipPaths);
-            PostMessageW(hwnd, WM_COMMAND, ID_SCAN, 0);
-        }
+        if (!g_autoRipPaths.empty() && !PostMessageW(hwnd, WM_APP_SCAN_FILES, 0, 0)) return -1;
         return 0;
     }
     case WM_SIZE:
@@ -4302,11 +3648,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_progress.skipped.load() ? L"  (unreadable bytes skipped)" : L"");
             SetWindowTextW(g_status, s);
             InvalidateRect(hwnd, &g_progressRect, FALSE);
-        } else if (wp == TIMER_TYPED) {
-            KillTimer(hwnd, TIMER_TYPED);
-            syncProcs();
-        } else if (wp == TIMER_PROCS) {
-            autoRefreshProcs();
         } else if (wp == TIMER_LOAD) {
             if (IsIconic(hwnd)) return 0;
             sampleLoad();
@@ -4378,22 +3719,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if ((HIWORD(wp) == CBN_DROPDOWN || HIWORD(wp) == CBN_CLOSEUP || HIWORD(wp) == CBN_SELCHANGE) &&
             (HWND)lp == g_source) sourceChanged();    /* chevron, text */
         switch (LOWORD(wp)) {
-        case ID_SEARCH:
-            if (HIWORD(wp) == EN_CHANGE) {
-                if (GetWindowTextLengthW(g_search) > 0) {
-                    g_chosenPaths.clear();
-                    if (g_procsStale) SetTimer(hwnd, TIMER_TYPED, 600, nullptr);    /* a fresh list costs up to a second: not between two keys */
-                }
-                applyProcFilter();
-            }
-            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(hwnd, &g_fields[F_SOURCE], FALSE);
-            break;
         case ID_FILTER: if (HIWORD(wp) == EN_CHANGE && !g_filterQuiet) applyResultFilter(false); break;
-        case ID_REFRESH: refreshProcesses(); break;
-        case ID_FILE: pickFile(); break;
+        case ID_FILE: pickFiles(false); break;
+        case ID_FOLDER: pickFiles(true); break;
         case ID_SCAN_SETTINGS: showScanSettings(); break;
         case ID_PRESETS: showPresetMenu(); break;
-        case ID_PROCESS: showProcessMenu(); break;
         case ID_DETAILS: case ID_D_CLOSE:
             setChecked(g_details, !isChecked(g_details));
             g_settings.details = isChecked(g_details); g_settings.save(settingsPath());
@@ -4403,8 +3733,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_WORKSPACE: showWorkspace(); break;
         case ID_DASHBOARD: showDashboard(); break;
         case ID_MODE_URL: case ID_MODE_REGEX: switchMode(LOWORD(wp) == ID_MODE_REGEX); break;
-        case ID_DUMP: dumpSelected(); break;
-        case ID_KILL: killSelected(); break;
         /* Scan and Pause/Stop share a place: the second half of a double click is not meant for the newcomer */
         case ID_SCAN: if (!lp || GetTickCount64() - g_swapAt > GetDoubleClickTime()) doScan(); break;
         case ID_PAUSE:
@@ -4431,7 +3759,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_TREE: setChecked(g_tree, !isChecked(g_tree)); break;
         case ID_CATCH: setChecked(g_catch, !isChecked(g_catch)); sourceChanged(); break;
         case ID_BY_SITE: setChecked(g_bySite, !isChecked(g_bySite)); applyResultFilter(); break;
-        case ID_INFO: showProcInfo(); break;
         case ID_IGNORE: setChecked(g_ignoreChip, !isChecked(g_ignoreChip)); applyResultFilter(); break;
         case ID_ENC_ASCII: case ID_ENC_UTF16: case ID_ENC_B64: case ID_ENC_HEX: case ID_ENC_ESC:
         case ID_ENC_INFLATE: case ID_P_JWT:
@@ -4448,27 +3775,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (GetWindowTextLengthW(g_custom) > 0) setRegexMode();
             }
             break;
-        case ID_SOURCE:
-            if (HIWORD(wp) == CBN_DROPDOWN) syncProcs();
-            /* SELENDOK too: picking the entry that was chosen already is no change, but drops the files */
-            if (HIWORD(wp) == CBN_SELCHANGE || HIWORD(wp) == CBN_SELENDOK) { g_chosenPaths.clear(); sourceChanged(); }
-            break;
         }
         return 0;
     case WM_DROPFILES:
         onDrop((HDROP)wp);
         return 0;
+    case WM_APP_SCAN_FILES:
+        if (!g_autoRipPaths.empty()) {
+            setSourcePaths(std::move(g_autoRipPaths));
+            g_autoRipPaths.clear();
+            doScan();
+        }
+        return 0;
     case WM_COPYDATA: {
         auto* cds = (COPYDATASTRUCT*)lp;
         if (!cds || cds->dwData != kDropMagic) break;
+        if (g_scanning || g_closing || !IsWindowEnabled(hwnd) || !g_autoRipPaths.empty()) return FALSE;
         const auto names = ur::parsePathHandoff(cds->lpData, cds->cbData);
         std::vector<std::filesystem::path> paths;
         for (const auto& name : names) paths.emplace_back(name);
-        if (!paths.empty() && !g_scanning) {
-            setSourcePaths(std::move(paths));
-            SetForegroundWindow(hwnd);
-            PostMessageW(hwnd, WM_COMMAND, ID_SCAN, 0);
-        }
+        if (paths.empty() || std::any_of(paths.begin(), paths.end(), [](const auto& path) { return !path.is_absolute(); }))
+            return FALSE;
+        if (!PostMessageW(hwnd, WM_APP_SCAN_FILES, 0, 0)) return FALSE;
+        g_autoRipPaths = std::move(paths);
         return TRUE;
     }
     case WM_NOTIFY: {
@@ -4545,92 +3874,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         applyResultFilter();
         return 0;
     }
-    case WM_APP_DUMP_DONE: {
-        if (g_dumpThread.joinable()) g_dumpThread.join();
-        if (wp) {
-            std::error_code ec;
-            const auto mb = std::filesystem::file_size(g_dumpPath, ec) / (1024 * 1024);
-            SetWindowTextW(g_status, (L"Dump written: " + g_dumpPath + L"  (" + std::to_wstring(mb) + L" MB)").c_str());
-        } else {
-            std::wstring why = L"Could not write the dump (error " + std::to_wstring((DWORD)lp) + L").";
-            if ((DWORD)lp == ERROR_ACCESS_DENIED && !g_elevated) why += L"\r\n\r\nIt runs with higher rights: start StringRipper as administrator.";
-            SetWindowTextW(g_status, L"Dump failed.");
-            MessageBoxW(hwnd, why.c_str(), L"Dump", MB_ICONWARNING);
-        }
-        return 0;
-    }
-    case WM_APP_UPDATE_FOUND: {
-        const bool manualOnly = lp == 2;
-        std::wstring msg = L"StringRipper " + widen(g_update.version) +
-            L" is available (you have " STRINGRIPPER_VERSION L").\r\n\r\n";
-        if (!g_update.changelog.empty()) msg += widen(g_update.changelog) + L"\r\n\r\n";
-        if (manualOnly) {
-            msg += L"Open the download page?";
-            if (MessageBoxW(g_ss ? g_ss : hwnd, msg.c_str(), L"Update available", MB_YESNO | MB_ICONINFORMATION) == IDYES)
-                ShellExecuteW(hwnd, L"open", g_update.notes.empty() ? kReleasesPageUrl
-                              : widen(g_update.notes).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return 0;
-        }
-        msg += L"Yes: update now.   No: later.   Cancel: skip this version.";
-        int r = MessageBoxW(g_ss ? g_ss : hwnd, msg.c_str(), L"Update available", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (r == IDYES) {
-            SetWindowTextW(g_status, L"Downloading update...");
-            startUpdateDownload();
-        } else if (r == IDCANCEL) {
-            g_updatePrefs.skipped = g_update.version;
-            g_updatePrefs.save(updatePrefsPath());
-        }
-        return 0;
-    }
-    case WM_APP_UPDATE_PROGRESS: {
-        wchar_t s[64]; _snwprintf_s(s, _TRUNCATE, L"Downloading update... %d%%", (int)wp);
-        SetWindowTextW(g_status, s);
-        return 0;
-    }
-    case WM_APP_UPDATE_UPTODATE:
-        MessageBoxW(g_ss ? g_ss : hwnd, L"You are on the latest version.", L"StringRipper", MB_OK | MB_ICONINFORMATION);
-        return 0;
-    case WM_APP_UPDATE_DONE: {
-        if (wp == 1) {
-            if (g_updateThread.joinable()) g_updateThread.join();
-            std::string err;
-            if (ur::selfReplace(g_updateDownloadPath, g_update.sha256, &err)) {
-                // Release the single-instance mutex first, or the relaunched
-                // exe collides with this still-closing one and bows out.
-                if (g_instanceMutex) { ReleaseMutex(g_instanceMutex); CloseHandle(g_instanceMutex); g_instanceMutex = nullptr; }
-                ur::relaunchSelf();
-                DestroyWindow(hwnd);
-            } else {
-                std::error_code ec; std::filesystem::remove(g_updateDownloadPath, ec);
-                std::wstring m = L"Could not install the update: " + widen(err) +
-                    L"\r\n\r\nOpen the download page instead?";
-                SetWindowTextW(g_status, L"Update could not be installed");
-                if (MessageBoxW(g_ss ? g_ss : hwnd, m.c_str(), L"Update", MB_YESNO | MB_ICONWARNING) == IDYES)
-                    ShellExecuteW(hwnd, L"open", kReleasesPageUrl, nullptr, nullptr, SW_SHOWNORMAL);
-            }
-        } else {
-            wchar_t* m = (wchar_t*)lp;
-            SetWindowTextW(g_status, L"Update check failed");
-            if (g_updateManual)
-                MessageBoxW(g_ss ? g_ss : hwnd, m ? m : L"Update failed.", L"Update", MB_OK | MB_ICONWARNING);
-            free(m);
-        }
-        return 0;
-    }
     case WM_DESTROY:
         g_cancelFlag = true; g_closing = true;
-        g_updateCancel = true;
         g_scanGate.setPaused(false);
         RevokeDragDrop(g_filter);
         if (g_scanThread.joinable()) g_scanThread.join();
         if (g_dumpThread.joinable()) g_dumpThread.join();
-        if (g_updateThread.joinable()) g_updateThread.join();
-        if (!g_updateDownloadPath.empty()) {
-            std::error_code ec; std::filesystem::remove(g_updateDownloadPath, ec);
-        }
-        { MSG pending{};
-          while (PeekMessageW(&pending, hwnd, WM_APP_UPDATE_DONE, WM_APP_UPDATE_DONE, PM_REMOVE))
-              if (pending.wParam == 0) free((wchar_t*)pending.lParam); }
         { MSG pending{};
           while (PeekMessageW(&pending, hwnd, WM_APP_DONE, WM_APP_DONE, PM_REMOVE))
               delete (std::vector<ur::Group>*)pending.lParam;
@@ -4662,7 +3911,7 @@ int runGui(HINSTANCE hInst) {
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = CreateSolidBrush(kBg);
-    wc.lpszClassName = L"StringRipperWindow";
+    wc.lpszClassName = kFileWindow;
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     wc.hIconSm = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
@@ -4684,19 +3933,6 @@ int runGui(HINSTANCE hInst) {
     ur::poolSetup().enter = [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); };
     if (g_statusFull.empty() && !g_scanning)
         SetWindowTextW(g_status, (L"Ready. " + std::to_wstring(ur::chooseThreads(0)) + L" scan workers, below normal priority.").c_str());
-    ur::cleanupSelfReplace();
-    g_updatePrefs.load(updatePrefsPath());
-    if (!g_updatePrefs.asked) {
-        int r = MessageBoxW(g_main,
-            L"StringRipper can check GitHub for a newer version on startup and "
-            L"install it for you.\r\n\r\nYour presets and saved scans are kept.\r\n\r\n"
-            L"Check for updates automatically?",
-            L"StringRipper updates", MB_YESNO | MB_ICONQUESTION);
-        g_updatePrefs.autoCheck = (r == IDYES);
-        g_updatePrefs.asked = true;
-        g_updatePrefs.save(updatePrefsPath());
-    }
-    if (g_updatePrefs.autoCheck) startUpdateCheck(false);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -4707,7 +3943,6 @@ int runGui(HINSTANCE hInst) {
         if (m.message == WM_KEYDOWN && IsWindowEnabled(g_main)) {
             const bool ctrl = GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0;
             if (m.wParam == VK_RETURN && (m.hwnd == g_search || m.hwnd == g_custom)) {
-                if (m.hwnd == g_search && !selectedPid()) syncProcs();      /* typed and Enter before the list caught up */
                 if (!g_scanning) doScan();
                 continue;
             }
@@ -4727,43 +3962,58 @@ int runGui(HINSTANCE hInst) {
 
 } // namespace
 
-static void forwardPaths(HWND ex, const std::vector<std::filesystem::path>& paths) {
+static bool forwardPaths(HWND ex, const std::vector<std::filesystem::path>& paths) {
     std::wstring buf;
     for (const auto& p : paths) { buf += p.wstring(); buf.push_back(L'\0'); }
     buf.push_back(L'\0');
     COPYDATASTRUCT cds{ kDropMagic, (DWORD)(buf.size() * sizeof(wchar_t)), (PVOID)buf.data() };
-    SendMessageW(ex, WM_COPYDATA, 0, (LPARAM)&cds);
+    DWORD_PTR accepted = 0;
+    return SendMessageTimeoutW(ex, WM_COPYDATA, 0, (LPARAM)&cds,
+                               SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 3000, &accepted) && accepted;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    g_elevated = elevated();
-    bool cliFlag = false;
-    for (int i = 1; i < __argc; ++i) {
-        std::wstring a = __wargv[i];
-        if (a == L"--rip-pid" && i + 1 < __argc) g_autoRipPid = (uint32_t)wcstoul(__wargv[++i], nullptr, 10);
-        else if (!a.empty() && (a[0] == L'-' || a == L"/?")) cliFlag = true;
-        else {
-            std::error_code ec;
-            if (std::filesystem::exists(std::filesystem::path(a), ec)) g_autoRipPaths.emplace_back(a);
-            else cliFlag = true;
-        }
+    int argc = 0;
+    std::unique_ptr<wchar_t*, decltype(&LocalFree)> args(CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree);
+    if (!args || argc < 1) {
+        cliPathMessage(STD_ERROR_HANDLE, "error: could not read command line\n");
+        return 2;
     }
-    if (cliFlag && !g_autoRipPid) return runCli(__argc, __wargv);
+    wchar_t** argv = args.get();
+    // Route all options before looking up any paths, including option values.
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i][0] == L'-' || wcscmp(argv[i], L"/?") == 0) return runCli(argc, argv);
+    }
+    for (int i = 1; i < argc; ++i) {
+        std::error_code ec;
+        auto path = std::filesystem::absolute(argv[i], ec);
+        if (!argv[i][0] || ec || !std::filesystem::exists(path, ec)) return runCli(argc, argv);
+        g_autoRipPaths.push_back(std::move(path));
+    }
+    g_elevated = elevated();
 
     /* one GUI instance: a second launch hands its dropped paths to the first
        and bows out, so scans never race each other. */
-    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"StringRipper.SingleInstance.v1");
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, kFileMutex);
     const DWORD mutexError = GetLastError();
     if (mutexError == ERROR_ALREADY_EXISTS || (!mtx && mutexError == ERROR_ACCESS_DENIED)) {
-        HWND ex = FindWindowW(L"StringRipperWindow", nullptr);
+        HWND ex = FindWindowW(kFileWindow, nullptr);
+        if (mtx) CloseHandle(mtx);
         if (ex) {
-            if (IsIconic(ex)) ShowWindow(ex, SW_RESTORE);
+            if (IsIconic(ex)) ShowWindowAsync(ex, SW_RESTORE);
             SetForegroundWindow(ex);
-            if (!g_autoRipPaths.empty()) forwardPaths(ex, g_autoRipPaths);
+            if (g_autoRipPaths.empty() || forwardPaths(ex, g_autoRipPaths)) return 0;
         }
-        return 0;
+        MessageBoxW(nullptr, L"StringRipper is busy or unavailable. Check the existing window and retry when ready.",
+                    L"StringRipper", MB_OK | MB_ICONWARNING);
+        return 2;
     }
-    g_instanceMutex = mtx;
-    return runGui(hInst);
+    if (!mtx) {
+        MessageBoxW(nullptr, L"Could not start a single file window.", L"StringRipper", MB_ICONWARNING);
+        return 2;
+    }
+    const int result = runGui(hInst);
+    ReleaseMutex(mtx);
+    CloseHandle(mtx);
+    return result;
 }

@@ -1,0 +1,690 @@
+@DATABASE StringRipper.guide
+@FONT topaz.font 8
+@$VER: StringRipper.guide %VERSION%
+@AUTHOR Andreas Wendorf
+@INDEX Main
+@NODE Main "StringRipper %VERSION% for Amiga"
+@{b}StringRipper %VERSION%@{ub}   Links, text and patterns on classic Amiga
+
+Choose @{b}Try example@{ub} or press D. Eight links appear. Choose @{b}Unique@{ub}
+to see six different values. Type park in @{b}Filter@{ub} and press Return.
+Three remain. The count beside each value includes repeated hits.
+Use Results / Selection / Restore all hits to return to the eight.
+For your own file, use File / New search, Browse, then Scan.
+
+    @{"  First scan and controls   " LINK Window}   @{"  Keys and shortcuts    " LINK Keys}
+    @{"  Search and encodings      " LINK Search}   @{"  Regular expressions   " LINK Regex}
+    @{"  Archives and disks        " LINK Archives}   @{"  Results and filtering " LINK Results}
+    @{"  Presets and menus         " LINK Menus}   @{"  Copy and export       " LINK Export}
+    @{"  Memory and progress       " LINK Memory}   @{"  Status and errors     " LINK Status}
+    @{"  Hardware and installation " LINK Install}   @{"  Update and removal    " LINK Remove}
+    @{"  ARexx and example script  " LINK Rexx}   @{"  All commands          " LINK Commands}
+    @{"  Shell and batch mode      " LINK Shell}   @{"  Desktop differences   " LINK Limits}
+    @{"  About and licence         " LINK About}
+@ENDNODE
+
+@NODE Window "First scan and controls"
+@{b}1  File@{ub}
+Use Browse or type the path of one document. On a Workbench with
+drop support, drag one file icon into the window to fill File.
+Starting with a document from Workbench or Shell also fills File.
+Check the path and choose Scan when ready. Dropping runs nothing.
+Auto uses the extension. Select Raw to read original bytes or
+pick a specific archive format to handle an unusual filename.
+
+Browse opens a file requester. With ASL, select the file and
+confirm with the requester button. The compact picker for low RAM
+shows 32 entries at a time. Click a drawer marked > to enter it.
+Use Parent, Prev and Next to navigate. Click a file or type it in
+Name, then choose Open. A typed drawer path takes effect on Return.
+Cancel or the close gadget leaves the old selection in place.
+If there is too little space for that window, an inline prompt
+uses the File field temporarily. Enter a full path there, then
+press Return or click Open or Save. Back restores your old path.
+Save restores the source field before writing the new file.
+
+@{b}2  Search@{ub}
+Links finds web addresses. For a first text search, open README,
+choose Text, type stringripper beside Regex and select ASCII.
+Leave Case off and press Scan. For a pattern, choose Regex or
+Presets. The encoding and type buttons open lists of options.
+Return in File or the search box starts a scan. The list resets
+when the file opens. A failed open keeps the last results.
+The header shows the CPU, RAM budget and ARexx availability.
+
+@{b}Pause@{ub} preserves your position. Resume continues. Stop or Escape
+ends the scan, including when paused. A disk read may delay these
+actions. Plain files keep complete rows. Only complete archive
+members count. Check for DONE before using the results.
+
+@{b}3  Filter@{ub}
+Click a row for details. Enter part of its value and press Apply.
+Clear removes the filter. Double-click a row to read it in a
+larger area. Back or Escape returns to the list. Help opens the
+built-in instructions. Hold the right mouse button for the menus.
+
+@{"Menus" LINK Menus}  @{"Search" LINK Search}  @{"Results" LINK Results}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Keys "Keys and shortcuts"
+@{b}Outside the three text fields@{ub}
+  D   try the example              H or Help   help or back
+  P   focus File                   B   browse for a file
+  T   cycle input type             S   scan the source
+  U   links                        F   enter literal text
+  X   toggle Regex                 K   open or close Presets
+  M   cycle encoding               C   toggle Case
+  L or Ctrl-F   focus Filter       A   apply the filter
+  R   clear the filter             G   toggle Unique
+  O   cycle result order           Y or Ctrl-C   copy a value
+  E   export in current format     I   switch file path and value
+  Space    pause or resume         Esc   stop a scan or go back
+
+  Up and Down                 select previous or next row
+  Shift-Up and Shift-Down     first or last row
+  Left and Right              back or forward one list page
+  Return or double-click      open details, Return goes back
+  [ and ] or comma and dot    previous or next detail page
+  Left and Right in details   previous or next detail page
+  Shift-Left and Shift-Right  first or last detail page
+  < and >                     first or last detail page
+
+Click detail arrows to page. Shift-click jumps to either end.
+Use the arrows and Return in option lists. Numbers choose entries
+from left to right, then top to bottom. In Presets use 1 to 8.
+In Help, click a topic or use the arrows. Escape closes a panel.
+
+@{b}Editing@{ub}
+Return in File or Search starts a scan. Return in Filter applies
+the filter. Use normal string editing while a text field is active.
+Click outside the field before using single-key shortcuts.
+Closing the window discards the in-memory list. Save rows first.
+
+@{"Window" LINK Window}  @{"Results" LINK Results}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Search "Search and encodings"
+@{b}Links@{ub} selects URLs. Supported schemes are http,
+https, ftp, ftps, ws, wss, rtsp, rtmp, mms and udp, followed by ://.
+The detector checks the host and trims common trailing punctuation.
+It handles dotted names, IPv4 and localhost. Hosts may be up to
+253 bytes long, with at most 63 bytes per label.
+
+@{b}Text@{ub} selects a literal string of up to 127 bytes.
+Punctuation is literal. Overlapping matches can occur. The value
+keeps its original case. @{b}Case@{ub} applies to text and patterns. With
+Case off, A-Z match a-z. The display filter always folds ASCII case.
+
+@{b}Encoding@{ub} applies to the next scan. Click the current name to choose.
+  ASCII     Read single-byte text, including Latin-1 characters.
+  PETSCII   Use upper-case letters and approximate graphics.
+  SHIFTED   Swap the upper and lower letter ranges for mixed case.
+  UTF16LE   Read little-endian pairs starting at byte zero.
+  UTF16BE   Read big-endian pairs starting at byte zero.
+
+PETSCII searches converted text. Some graphics appear as dots.
+Each input byte still occupies one position. UTF-16 displays the
+Latin-1 subset. Other code units separate strings. A final unpaired
+byte ends the scan with ERROR. Offsets count original bytes.
+In ASCII mode a UTF-16 byte order mark at the start of an archive
+member selects its byte order for that member. For plain files
+select the correct mode yourself. Settings apply at the next scan.
+
+@{"Regex" LINK Regex}  @{"Archives" LINK Archives}  @{"Results" LINK Results}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Regex "Regular expressions"
+Choose @{b}Regex@{ub} and enter a pattern beside it. For example, with Case
+off, (rose|leaf)-[0-9]{2,4} finds Rose-12 and LEAF-385.
+Use ^[A-Z]+[0-9]+$ with Case on for runs like AB23.
+
+  .                 one printable byte
+  [a-z]  [^0-9]     character class or its complement
+  (red|blue)        group and alternatives
+  ^  $              start and end of a printable run
+  ?  *  +           optional, zero or more, one or more
+  {n} {n,m} {n,}    exact, bounded or open repeat
+  \\d  \\w  \\s        digits, ASCII word bytes incl. _, space
+  \\D  \\W  \\S        complements within printable runs
+  \\xHH  \\.  \\\\      hexadecimal byte, literal dot, backslash
+
+A run contains bytes 32 to 126 and 160 to 255 after conversion.
+Control bytes, tabs and line breaks break the run. A match never
+crosses one of these boundaries or joins two archive members.
+The leftmost start wins, then the longest value at that start.
+The next search resumes after the match. The whole match is kept.
+
+Enter 1 to 127 bytes. Groups nest to eight levels. The compiled
+pattern can have up to 384 instructions and 64 classes. Repeats
+consume instructions. Empty alternatives and expressions that
+can match empty text are refused. Lookaround, backreferences,
+capture output, lazy repeats and Unicode classes are unavailable.
+A rejected pattern leaves the last accepted search unchanged.
+COMPLEX stops expensive retries. Prefer precise classes to .*.
+
+@{"Search" LINK Search}  @{"Status" LINK Status}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Archives "Archives and disk images"
+@{b}Auto@{ub} uses .zip, .lha, .lzh, .adf and .dms, ignoring case. Other
+names use Raw. Force ZIP, LHA, ADF or DMS for a different extension.
+Choose Raw to search the original bytes of any file. The program
+reads members directly. It never mounts a disk, executes a member
+or extracts it to a drawer. Nested containers are ordinary data.
+
+  ZIP   Single disk, stored or deflate, including data descriptors.
+        UTF-8 names use Latin-1 where possible. Other characters
+        appear as backslash-u or backslash-U and hex digits.
+        Legacy DOS names use code page 437. No ZIP64 or encryption.
+  LHA   Levels 0, 1 and 2. Stored -lh0- or -lz4-, compressed
+        -lh4-, -lh5-, -lh6- and -lh7-. LZH uses the same reader.
+  ADF   Standard DD or HD images with DOS0 to DOS5 OFS or FFS.
+        The reader walks files and drawers up to 32 levels deep.
+        Names use the classic 30 byte limit. Links are unsupported.
+  DMS   Stored, RLE, Quick, Medium, Deep, Heavy 1 and Heavy 2
+        tracks in sequence. Input up to 4 MiB. Use complete disks.
+        Partial OFS can work when the root and all referenced sectors
+        are present. Encrypted disks and split sets are unsupported.
+        Compressed tracks can need a disk image worth of free memory.
+        Allow extra RAM for the decoder, results and Workbench.
+
+Allow up to 32 MiB for input and 32 MiB total expanded file data,
+8 MiB per file, 1024 entries including drawers and 255 bytes per
+member path including any display escapes. Memory may run out first.
+Unsupported methods stop the scan. Verify the final state. A damaged
+or incomplete member never adds visible rows. Earlier checked members
+remain available. ZIP and LhA check member CRCs. Disk images use the
+checks available in their format. Raw FFS data has no file CRC.
+
+@{"Results" LINK Results}  @{"Limits" LINK Limits}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Results "Results and filtering"
+The list starts in scan order. Offsets count original bytes from
+zero. In an archive each uncompressed file starts at zero. Member
+shows the filename. The heading records the search and encoding
+used for this scan. Ellipses shorten only the preview.
+
+Select a row to see its number, byte position and length in display
+bytes. Hexadecimal offsets appear when space permits. File or I
+shows the source path or archive member. Value or I returns to
+the result. Read long text with the detail arrows or [ and ].
+Use < or > for the first or last page. Double-click for more room.
+
+@{b}Filter@{ub} narrows the stored results. Choose Value to search the text
+or File to search the source path. In an archive File uses the
+member path. Type up to 127 bytes and press Return or Apply.
+Matching always ignores ASCII case. Clear removes the text.
+The selected hit stays selected when it is still visible. A value
+filter highlights the first occurrence and opens its page.
+The filter and its scope carry over to the next scan.
+
+@{b}Unique@{ub} groups byte-identical values after filtering. Count shows
+their frequency. The first occurrence supplies the offset and
+source. Turn Unique off to see every individual occurrence.
+@{b}Order@{ub} sorts by value, file or numeric offset. Text sorts by byte.
+Input restores scan order. A fresh scan starts in input order
+with individual rows. Sorting never alters the source.
+
+On wide screens use the six actions in the detail area.
+Filter value and Filter file use the selected text as a substring.
+Use a shorter filter if it exceeds 127 bytes. All hits removes
+filtering and grouping and restores the original order. These
+actions also appear in Results / Selection. Clear results releases
+the list. File / New search resets the document and search too.
+
+@{"Copy and export" LINK Export}  @{"Keys" LINK Keys}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Menus "Presets and menus"
+Hold the right mouse button and choose a command.
+
+  File      New search, Open, Try example, Load or Save preset, Quit
+  Search    Links, Text, Regex, Presets, Case, input type, encoding,
+            Scan, Pause or Resume, Stop
+  Results   Details, file or value, paging, Jump to, Selection,
+            filters, Unique, Order by, Clear results
+  Export    Copy one or all, save TSV, TXT, CSV or JSON
+  Help      First steps, Search options, Results, Keyboard, About
+
+The short window keeps navigation, sorting, copying all results
+and New search in the menus. On larger screens the bottom buttons
+also offer these actions. Use Help or H and click a topic. Back
+or Escape closes a panel. Only Stop, Pause and closing the window
+are available while scanning.
+
+@{b}Presets@{ub}
+Choose a pattern to place it in Search. It remains editable until
+you press Scan. Try Example, Presets, Example flowers, Scan.
+With the default options six matches appear.
+
+  1 Words            four or more letters from A to Z
+  2 Numbers          runs of decimal digits
+  3 Dates            four, two and two digits with dashes
+  4 Times            two digits, a colon and two digits
+  5 File names       simple names with short extensions
+  6 Text lines       runs of at least four display characters
+  7 Labels           letters, a dash and digits
+  8 Example flowers  Rose or Leaf, a dash and digits
+
+These patterns recognise shapes. A date still needs checking.
+@{b}File / Save preset@{ub} writes the input type, encoding, case setting,
+search kind and query to a new file. File / Load preset restores
+only these settings. It leaves the path, current rows and display
+filter alone. Check the settings and press Scan when ready.
+An invalid preset keeps the last accepted settings. Presets hold
+data only. Nothing is loaded or written automatically at startup.
+
+@{"First scan" LINK Window}  @{"Regex" LINK Regex}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Export "Copy and export"
+@{b}Copy@{ub} puts the entire selected value on clipboard unit 0, even
+while viewing the file. It omits the offset and line break.
+Copy all writes one value per visible row with a final line feed.
+Use Results / Selection to copy the source path or decimal offset.
+Copy requires clipboard.device and free memory. Leave room in
+CLIPS: for use after exit.
+
+@{b}Export@{ub} saves complete visible rows in displayed order. Choose a
+format and enter a new name. In ASL confirm with the button (OK).
+Use Return for the inline prompt instead. The bottom format
+selector sets a default for E. The Export menu opens a specific
+format directly. Use a writable drawer with space for a temporary
+drawer. Existing files are refused. Cancel leaves files alone.
+Wait for DONE if the output must cover the whole input.
+
+  TSV   Default. Tab-separated, no header, one line feed per row.
+        A plain or Raw scan writes decimal byte offset and value.
+        An archive writes entry number, path, byte offset and value.
+  TXT   Values only. One line feed after each value.
+  CSV   Header and seven columns, with CR and LF after each row.
+        Text fields use double quotes. Embedded quotes are doubled.
+        A leading apostrophe protects text beginning with = + - or
+        the at sign, including after initial spaces.
+  JSON  An array of records in ASCII, with escaped Latin-1 text.
+
+CSV and JSON include file, member, name, offset, length, count
+and value. File holds the input path. Member and name identify
+the archive entry. They are zero and empty for plain files.
+Length counts display bytes. Count is one unless Unique groups
+occurrences. TXT, TSV and CSV use single-byte display characters.
+Use JSON for lossless structured text. An empty scripted export
+has no data rows. CSV keeps its header and JSON an empty array.
+
+@{"Results" LINK Results}  @{"Commands" LINK Commands}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Memory "Memory and progress"
+Each new scan frees the old results and sizes its search budget
+from free public RAM. The display shows use and budget in KiB.
+MEMORY returns the counts in bytes. This includes row indexes,
+match text, member paths and working buffers. System components
+and the clipboard need additional space.
+
+The usual reserve is a quarter of free memory or 32 KiB, whichever
+is larger. With 48 KiB free or less the search uses at most a third.
+The program checks remaining space again when allocating. A lack
+of continuous space can stop a scan below the displayed budget.
+The maximum budget is just under 1 GiB.
+
+On 68020 and later, files over 4 KiB in Raw mode (including plain
+files in Auto) can use a 64 KiB read buffer. This needs a search
+budget of at least 2 MiB. If space is tight, reads use the small
+buffer. Input is still processed in steps of up to 4 KiB. Pause or
+Stop can take effect between steps, after a disk read returns.
+
+The list grows in pages. Text uses the space it needs. A long link
+or pattern may need room for two copies during a scan. A very large
+GET, Copy or archive decoder also needs free memory. DMS methods
+beyond RLE retain nonempty sectors until the scan ends. Use Export to
+keep the full visible list. Filter hides rows and retains the data.
+
+During a scan the bottom line tracks processed bytes. A bar gives
+an estimate when progress is known. Archive progress can move in
+steps or show the current file instead. Only complete archive
+members enter the list. At DONE the byte count is the sum of their
+original file lengths. It excludes folders and archive headers.
+
+Unique needs about four more bytes per stored row. If there is
+too little space, the list stays available without grouping.
+If you see LIMIT, use a more specific search or free more memory.
+For a result that did not fit, the byte position marks the first
+omitted value. In an archive it is relative to the CURRENT member.
+A slow drive may delay Stop until the current read returns.
+Typing a path or using --batch can save memory on a small system.
+
+@{"Results" LINK Results}  @{"Status" LINK Status}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Install "Hardware and installation"
+Use AmigaOS 2.04 or later and a public screen of 640 x 200 or
+larger. Use an 8 point screen font for small screens. At 352 pixels
+of window height or more the application uses its own taller type.
+At lower heights it uses topaz 8. With OS 3+ and at least 16 colours
+it requests shared colours. If unavailable, it uses system pens.
+A large title font can reduce usable space. The Workbench icon
+requests 16384 bytes of stack. In the Shell use Stack 16384 first.
+
+Allow 1 MiB or more for Workbench. A minimal 512 KiB setup can run
+short of space during a scan, in a requester or when the clipboard
+saves its contents to RAM. Close unused windows. Type the path to
+avoid loading a requester or use the batch commands.
+
+Unpack the complete LHA into an empty drawer. It contains all five
+programs and both icon sets. The unpacked files have colour icons
+with classic fallback images. Double-click @{b}Install@{ub}, choose a
+writable parent drawer and select the processor.
+
+The 68000 program works across the supported 68k family. The
+68020, 68030, 68040 and 68060 alternatives live under CPU in the
+unpacked drawer. Choose the exact CPU, or 68000 when unsure.
+All five use integer instructions and require no FPU. Each tuned
+program checks the CPU flags supplied by the system. If its flag
+is missing the program exits with code 10. Use the compatible
+68000 program when the system cannot identify the CPU.
+
+@{b}Choose icons@{ub}
+After choosing the CPU, select the icons for the installed drawer,
+program and guide. Either set works with every CPU.
+
+  Colour (with classic fallback)
+    The default uses 48 by 48 pixels for square-pixel screens.
+    Older icon libraries can display the classic images.
+  Classic (four colours)
+    Use these 48 by 24 pixel icons for a four-colour or
+    non-interlaced Workbench. They change when selected.
+
+You can cancel during selection before copying starts. Installer
+creates StringRipper-%VERSION% in the chosen parent. An existing
+drawer or icon of that name stops installation. Keep exports
+elsewhere.
+
+@{b}Desktop icon@{ub}
+Open the installed drawer. Select StringRipper alone and choose
+Icons / Leave Out. Double-click the StringRipper icon to start.
+Use Icons / Put Away to return the icon to its drawer. The program
+stays in the original drawer in both cases.
+
+@{b}Manual installation@{ub}
+Choose a parent where neither StringRipper-%VERSION% nor its .info
+exists. Use the Shell so you can copy files and icons separately.
+Create the drawer StringRipper-%VERSION%. Copy StringRipper into it
+from the unpacked drawer for 68000 or the matching CPU subdrawer.
+Add StringRipper.guide, README, example.rexx and LICENSE from the
+unpacked drawer.
+
+Open Icons/Colour or Icons/Classic in the unpacked drawer. Copy
+StringRipper.info and StringRipper.guide.info from that set into
+the new drawer. Copy StringRipper-%VERSION%.info from the same set
+into the parent, alongside the new drawer. Start StringRipper
+by its icon.
+
+Install needs Installer. The guide icon calls MultiView. On older
+systems open the file in an available AmigaGuide reader. Browse
+and Export use asl.library where practical. The compact picker
+works without ASL. ARexx needs rexxsyslib.library and RexxMast.
+
+@{"Updates" LINK Remove}  @{"Shell" LINK Shell}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Remove "Update and removal"
+@{b}Update@{ub}
+Close StringRipper and let scripts finish. Install the new version
+in a separate drawer. For another build of this same version,
+choose a different parent. Check the CPU choice, run a small
+scan and update paths in your own scripts. Keep the old drawer
+until the new version works. If you have a desktop icon, use
+Icons / Put Away on the old one after testing. Select the new
+program and choose Icons / Leave Out. To revert, put the new
+icon away and launch the earlier copy from its drawer.
+
+If installation stops part-way through, check the new drawer.
+Use a fresh destination to retry. Check for your own files before
+removing anything.
+
+@{b}Remove@{ub}
+Close the application. If you left its icon on Workbench, select
+that icon and choose Icons / Put Away. Remove only these
+distributed files, keeping your own documents and exports.
+
+  StringRipper              StringRipper.info
+  StringRipper.guide        StringRipper.guide.info
+  example.rexx              README                LICENSE
+
+When the drawer is empty, remove it and its .info. Workbench
+usually handles companion .info files together with their icons.
+There are no startup entries, assigns or system libraries to undo.
+
+@{"Installation" LINK Install}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Rexx "ARexx and example script"
+Start RexxMast if needed, then open the GUI. Each window tries once
+at startup to register the single public port STRINGRIPPER. Look
+for "ARexx  STRINGRIPPER" at the top or "ARexx" on small screens.
+"Local only" or "Local" means no public port. Changing focus leaves
+commands routed to the owner. Other windows run locally. They have
+no numbered ports. When the owner closes, open a new window to
+claim the free port. Close any file requester before sending commands.
+
+Use OPTIONS RESULTS and check RC immediately after each command.
+RESULT is available on success. A successful SCAN accepts work.
+Poll STATUS while RUNNING. PAUSED needs RESUME or CANCEL. Check
+for DONE before exporting a complete scan.
+
+    /* Read the current scan state */
+    options results
+    address STRINGRIPPER
+    'STATUS'
+    if rc = 0 then say result
+
+From the installed drawer, try a file containing a URL.
+
+    RX example.rexx RAM:input.txt RAM:links.tsv
+
+The script selects Auto, ASCII and URL detection. It clears the
+filter, waits for DONE and shows the first member and value if
+available. Long values show a 240 byte preview. The export keeps
+the full values. Use two paths without spaces and a new output
+name. Relative paths refer to the application's working drawer.
+
+@{b}Large results@{ub}
+For a visible row, INFO returns its original offset, a tab and its
+length in display bytes. Read one part at a time. Leave the scan
+and filter unchanged while reading. Use smaller parts if RAM is
+tight. This example reports the sizes of all parts of row one.
+
+    options results
+    address STRINGRIPPER
+    'INFO 1'
+    if rc ~= 0 then exit rc
+    parse var result pos '09'x size
+    do start = 0 to size-1 by 4096
+        'PART 1' start 4096
+        if rc ~= 0 then exit rc
+        say start length(result)
+    end
+
+@{b}Two-window check@{ub}
+Use fresh RAM: names and start with no StringRipper windows.
+Copy test_port.rexx from the unpacked drawer to RAM:test_port.rexx.
+Create RAM:local marker.txt with one line starting with sr-local-842.
+
+1. Open A, check for "ARexx  STRINGRIPPER", then open B. B
+   reports "ARexx  Local only". In B, find sr-local-842 in the
+   local marker file.
+   Expect one row at byte 0.
+2. With A still idle, run this in the Shell.
+
+       RX RAM:test_port.rexx RAM:owner.tsv
+
+   A shows sr-fixture-217 at byte 3. The export contains that one
+   row. B still shows its own marker at byte 0.
+3. Close A and repeat with RAM:second.tsv. Expect "STRINGRIPPER
+   unavailable", RC 10 and no new file. B still works locally.
+4. Open C and repeat with RAM:third.tsv. C now gets the command.
+
+@{"All commands" LINK Commands}  @{"Status" LINK Status}  @{"Shell" LINK Shell}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Commands "All commands"
+Command names ignore case. An argument occupies the rest of the
+line. Paths may contain spaces. Surround an argument with double
+quotes to keep leading or trailing spaces. Omit optional text to
+clear it. Square brackets here mark optional text.
+
+@{b}FIND [text]@{ub}       Literal text or empty for URLs. Turns Regex off.
+@{b}REGEX pattern@{ub}     Set and enable a regular expression.
+@{b}MODE ASCII@{ub}        Single-byte text, the default.
+@{b}MODE PETSCII@{ub}      Upper-case PETSCII.
+@{b}MODE SHIFTED@{ub}      Mixed-case PETSCII.
+@{b}MODE UTF16LE@{ub}      Aligned UTF-16, low byte first.
+@{b}MODE UTF16BE@{ub}      Aligned UTF-16, high byte first.
+@{b}CASE ON@{ub}           Require the same case for text or regex.
+@{b}CASE OFF@{ub}          Ignore ASCII case, the default.
+@{b}ARCHIVE type@{ub}      AUTO (default), RAW, ZIP, LHA, ADF or DMS.
+@{b}SAVEPRESET path@{ub}   Write the current search to a fresh file.
+@{b}LOADPRESET path@{ub}   Load settings, leaving the last results alone.
+@{b}SCAN path@{ub}         Start one input file with these settings.
+@{b}DEMO@{ub}              Scan the internal example with current options.
+                  The Example button resets options first.
+@{b}STATUS@{ub}            Read the state and counts.
+@{b}MEMORY@{ub}            Used/budget in bytes, initially 0/0.
+@{b}CURRENT@{ub}           Current member path or an empty string.
+@{b}PAUSE@{ub}             Put a running scan on hold.
+@{b}RESUME@{ub}            Continue the active scan.
+@{b}CANCEL@{ub}            End an active scan and keep completed rows.
+@{b}CLEAR@{ub}             Release results and return to IDLE.
+@{b}SCOPE VALUE@{ub}       Filter match values, the initial setting.
+@{b}SCOPE FILE@{ub}        Filter the member or plain source path.
+@{b}FILTER [text]@{ub}     Keep rows containing text or clear the filter.
+@{b}ORDER type@{ub}        INPUT, VALUE, FILE or OFFSET.
+@{b}UNIQUE ON@{ub}         Group identical visible values.
+@{b}UNIQUE OFF@{ub}        Show each occurrence again.
+@{b}COUNT n@{ub}           Frequency for visible row n, normally one.
+@{b}GET n@{ub}             Row n from 1, as byte offset, tab and value.
+@{b}INFO n@{ub}            Byte offset, tab and full display byte count.
+@{b}PART n start count@{ub} Read value bytes without an offset prefix.
+                  Start at zero. Request 1 to 16384 bytes. The last
+                  part ends at the end of the value. A start past
+                  the last byte gives RC 10.
+@{b}MEMBER n@{ub}          Entry number, tab and path for visible row n.
+                  Empty reply for a plain file.
+@{b}EXPORT path@{ub}       Save visible rows with offsets as TSV.
+@{b}EXPORTTXT path@{ub}    Save visible values only.
+@{b}EXPORTCSV path@{ub}    Write the CSV table with header and counts.
+@{b}EXPORTJSON path@{ub}   Write the JSON records with counts.
+
+All row commands use one-based visible positions in the chosen
+order. A fresh scan clears grouping and sorting. A failed file
+open keeps the old list. Every output needs a new filename.
+
+While active use STATUS, MEMORY, CURRENT, GET, MEMBER, INFO,
+PART, FILTER, PAUSE, RESUME and CANCEL. Other changes, COUNT
+and exports return RC 10 if busy.
+PAUSE, RESUME and CANCEL return RC 5 when idle. Use these in
+ARexx. Batch mode waits for completion before its next command.
+For archive automation check STATUS before using GET or EXPORT.
+
+ARexx GET replies can hold up to 65535 bytes including the offset
+and tab. Larger replies give RC 10. Use INFO and PART or EXPORT.
+The batch GET command and file exports have no ARexx size limit.
+
+@{"Status" LINK Status}  @{"Regex" LINK Regex}  @{"ARexx" LINK Rexx}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Shell "Shell and batch mode"
+For a window, start the program in its installed drawer. An optional
+filename fills File. Use --version for the release and build.
+
+    Stack 16384
+    StringRipper --version
+    StringRipper README
+
+For a single unattended task, pass one quoted command per
+argument to --batch. This uses a separate session, waits for
+each scan and prints replies in order. It needs no public port.
+
+    StringRipper --batch "FIND guide" "SCAN README" "STATUS"
+    StringRipper --batch "SCAN RAM:links" "EXPORT RAM:out.tsv"
+    StringRipper --batch "REGEX Rose[0-9]+" "SCAN RAM:Garden.zip"
+    StringRipper --batch "DEMO" "UNIQUE ON" "EXPORTJSON RAM:links.json"
+
+The Shell interprets the asterisk as an escape. Type two stars for
+one literal star in a quoted Shell argument. In the window type the
+pattern directly. Use one command per ARexx message.
+
+Zero matches count as success. Warnings set the final return code
+to 5 and later commands still run. An error stops the batch with
+code 10. Ctrl-C during a scan stops the batch with code 5. Use
+ARexx if you need to check for DONE before deciding to export.
+
+@{"Commands" LINK Commands}  @{"Status" LINK Status}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Status "Status and errors"
+A typical STATUS reply is RUNNING 6/8 rows 4096 bytes.
+The two counts are visible and stored rows. The last number is
+the scan position in bytes. Archive counts include only confirmed
+rows. Use the state at the beginning of the reply for automation.
+
+  IDLE           Ready for the first scan.
+  RUNNING        Processing the source.
+  PAUSED         Holding position until RESUME or CANCEL.
+  DONE           Complete, including a search with no hits.
+  LIMIT          RAM ran out while collecting results. Rows kept
+                 so far may form only part of the expected list.
+  CANCELLED      Stopped at the user's request.
+  ERROR          Read failed, byte count overflowed or UTF-16
+                 input ended on a half character.
+  BAD ARCHIVE    Invalid layout, missing data or failed checksum.
+  ARCHIVE LIMIT  Too many entries or a size or depth limit.
+  UNSUPPORTED    Unsupported method, disk layout or name.
+  MEMORY         Too little working memory to start or decode.
+  COMPLEX        Pattern required too much repeated work.
+
+The first word is DONE only for a complete scan. A STATUS request
+itself succeeds even after an error. For other commands, RC 0 means
+success. RC 5 signals a warning such as CANCEL while idle. RC 10
+means a command, resource or file error. An asynchronous SCAN may
+return RC 0 and later stop with an error. Always check STATUS.
+
+Check paths, syntax, row numbers and available memory. For a long
+ARexx reply use INFO and PART. See the ARexx page for an example.
+Export needs a new path and write access.
+A missing port can indicate another open window or missing Rexx
+support. Close requesters before using scripts. If you cannot
+open a file requester, type a path or use the Shell.
+
+@{"Commands" LINK Commands}  @{"Memory" LINK Memory}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE Limits "Desktop differences"
+The classic version processes one local file at a time in blocks of
+up to 4096 bytes. It searches supported archive entries and disk
+files directly. There is no recursive folder scan or archive
+extraction. The archive page lists the supported formats.
+
+Paths use up to 255 bytes. Text, Regex and Filter use up to 127
+input bytes each. The number and length of results depend on RAM.
+Use files smaller than 4 GiB. Older filesystems and drivers can
+have much lower limits. See the separate archive size limits.
+
+Text output uses Latin-1. UTF-16 support is limited to aligned
+pairs with Latin-1 values. There is no automatic desktop encoding
+set or full Unicode display. The pattern language is a byte subset.
+Use native presets here. Desktop workspaces cannot be loaded.
+Only the window owning the STRINGRIPPER port accepts ARexx commands.
+
+@{"Archives" LINK Archives}  @{"Regex" LINK Regex}  @{"Memory" LINK Memory}  @{"Contents" LINK Main}
+@ENDNODE
+
+@NODE About "About and licence"
+StringRipper %VERSION% for Amiga
+Copyright 2026 Andreas Wendorf
+
+Distributed under the MIT licence. See LICENSE in this drawer.
+
+@{"Contents" LINK Main}
+@ENDNODE

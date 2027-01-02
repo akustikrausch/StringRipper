@@ -76,6 +76,72 @@ static const ur::Finding* onlyOne(const std::vector<ur::Group>& g, const std::st
 
 int main() {
     {
+        ur::Options urls, rx;
+        rx.mode = ur::Mode::Regex; rx.customRegex = "OAKS";
+        ur::Detector det(urls), re(rx);
+        bool shortUrl = true, four = true;
+        for (size_t pad = 0; pad < 64; ++pad) {
+            for (const char* start : {"ws://", "ws%3A//", R"(ws:\/\/)", R"(\u0077s\x3a//)"}) {
+                auto d = bytesOf(std::string(pad, '\0') + "OAKS\xE4" + start + "\xF6l.de");
+                ur::Sink s;
+                det.scan(d.data(), d.size(), "test", s, 9, true);
+                shortUrl &= s.items.size() == 1 && s.items[0].value == "ws://\xC3\xB6l.de" &&
+                            s.items[0].before == "OAKS\xC3\xA4" && s.items[0].hasOffset && s.items[0].offset == pad + 14;
+            }
+            auto d = bytesOf(std::string(pad, '\0') + "OAKS");
+            ur::Sink s;
+            re.scan(d.data(), d.size(), "test", s, 0, true);
+            four &= s.items.size() == 1 && s.items[0].offset == pad;
+        }
+        CHECK(shortUrl, "shortest protocol preserves ANSI context and source offset across map words");
+        CHECK(four, "four printable bytes at EOF still count in regex mode");
+    }
+    {
+        ur::Options urls;
+        bool parity = true;
+        for (size_t pad = 0; pad < 32; ++pad) for (size_t n = 0; n < 68; ++n) {
+            const std::string lead(pad, '.');
+            for (char c : {'A', 'f', '8', '+', '/', '_', '-'}) {
+                auto line = lead + std::string(n, c) + "." + std::string(15, 'b');
+                parity &= ur::detail::urlCandidate(line, urls) == (n >= 16);
+            }
+        }
+        CHECK(parity, "URL scan retains all possible encoded runs at every alignment");
+        auto text = std::string(150, '.') + "x https://short.example.com";
+        CHECK(ur::detail::urlCandidate(text, urls), "URL delimiter beyond short text");
+        urls.base64 = urls.hex = false;
+        CHECK(!ur::detail::urlCandidate(std::string(128, 'a'), urls), "disabled decoders skip plain text");
+        CHECK(ur::detail::urlCandidate(R"(https:\/\/short.example.com)", urls) &&
+              ur::detail::urlCandidate("https%3A%2F%2Fshort.example.com", urls), "escape candidates retained");
+        urls.escaped = false;
+        CHECK(!ur::detail::urlCandidate("https%3A%2F%2Fshort.example.com", urls), "escape option respected");
+        CHECK(ur::detail::urlCandidate("a://b.cd", urls), "minimum candidate size accepted");
+    }
+    {
+        bool parity = true;
+        for (size_t pad = 0; pad < 32; ++pad) for (size_t n = 0; n < 68; ++n) {
+            for (bool even : {false, true}) {
+                std::string input = std::string(pad, '.') + std::string(n, 'A') + "." +
+                                    std::string(15, 'A') + "." + std::string(17, 'A');
+                std::vector<std::string> runs, expected;
+                std::vector<std::pair<size_t, size_t>> spans, positions;
+                ur::detail::decodeRuns(input, 16, even, [](char c) { return c == 'A'; },
+                    [](const std::string& value) { return value; }, runs, &spans);
+                for (size_t i = 0; i < input.size();) {
+                    if (input[i] != 'A') { ++i; continue; }
+                    auto start = i;
+                    while (i < input.size() && input[i] == 'A') ++i;
+                    if (i - start < 16) continue;
+                    auto len = i - start;
+                    expected.push_back(input.substr(start, len - (even ? len % 2 : 0)));
+                    positions.emplace_back(start, i);
+                }
+                parity &= runs == expected && spans == positions;
+            }
+        }
+        CHECK(parity, "decoder run lengths and offsets match scalar reference at every alignment");
+    }
+    {
         std::vector<uint8_t> b;
         appendAscii(b, "https://plain.example.com/x");
         appendAscii(b, b64("https://encoded.example.com/x"));

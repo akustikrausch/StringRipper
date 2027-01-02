@@ -1,0 +1,75 @@
+stringripper %VERSION% for classic amiga
+
+unpack the whole lha into an empty drawer. it contains all five
+programs and both icon sets. open stringripper to try the 68000
+version. the unpacked icons use colour with a classic fallback.
+
+double-click install. choose a writable parent drawer, then your
+processor. choose 68000 if unsure. the 020, 030, 040 and 060 builds
+also run without an fpu. next choose the icons for your installation.
+
+  colour (with classic fallback)   48 by 48 pixels, default
+  classic (four colours)           48 by 24 pixels
+
+try classic on a four-colour or non-interlaced workbench.
+
+you can cancel during selection before copying starts. install creates
+stringripper-%VERSION%. an existing drawer or .info of that name stops
+installation. keep your own documents and exports separate.
+use stack 16384 in a shell. stringripper --version identifies the build.
+
+use amigaos 2.04 or later and at least 640 x 200 with an 8 point
+screen font. allow 1 mib or more. on a minimal 512 kib system try
+--batch or type the path. clipboard, long values, patterns and
+compressed files need additional memory. if a file dialog cannot
+open, type a path in file. press return to use it or back to cancel.
+
+try the example
+
+click outside any text field. press d for eight sample links.
+unique shows six different values.
+type park in filter and press return. three remain. hold the right
+mouse button and choose results / selection / restore all hits.
+try presets, example flowers, then scan. press h for help.
+
+your own file
+
+choose file / new search. browse, drop one file or type a path.
+auto reads supported zip, lha, lzh, adf and dms files by extension.
+raw reads file bytes. use links, type text or choose a regex preset.
+check encoding and case, then scan. space pauses or resumes. esc stops.
+file can save and load search presets. check the guide for format limits.
+
+click a row for details. double-click to expand. use i for the source
+and [ or ] to page. filter by value or file. copy takes the full
+value. export saves visible rows to a fresh tsv, txt, csv or json file.
+in the asl save dialog, confirm the new name with ok.
+check for done. results grow with free ram. limit means incomplete.
+
+on 020 and later, plain files can use a 64 kib read buffer when
+the search budget reaches 2 mib. smaller setups keep 4 kib reads.
+
+start rexxmast and open the window for scripting. the first window
+with the stringripper port accepts arexx. other windows stay local.
+open stringripper.guide in multiview or an amigaguide reader for
+commands, examples, errors, menus, limits and shortcuts.
+
+without installer, choose a parent where stringripper-%VERSION% and
+its .info are both absent. create the stringripper-%VERSION% drawer.
+copy stringripper from the top drawer for 68000 or the matching cpu
+drawer. add readme, license, example.rexx and stringripper.guide
+from the top drawer. use the shell to copy the files without icons.
+
+choose icons/colour or icons/classic in the unpacked drawer.
+copy stringripper.info and stringripper.guide.info from that set
+into the new drawer. copy stringripper-%VERSION%.info from the same
+set into its parent, alongside the new drawer.
+
+for a desktop icon, select the installed program and choose
+icons / leave out. use icons / put away before removal.
+
+install updates alongside the old version. choose another parent
+for a second copy of this version. check a scan, put away the old
+icon and leave out the new one. keep the old drawer for rollback.
+to remove, close the program and check for personal files. remove
+only those seven installed files, then the empty drawer and its icon.

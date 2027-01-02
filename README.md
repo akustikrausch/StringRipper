@@ -10,7 +10,7 @@ find urls or use regular expressions to search local files, archives and amiga d
 | macos | [universal zip](https://github.com/akustikrausch/StringRipper/releases/download/v1.8.0/StringRipper-1.8.0-macos.zip) | command line for apple silicon and intel |
 | classic amiga | [68k lha](https://github.com/akustikrausch/StringRipper/releases/download/v1.8.0/StringRipper-1.8.0.lha) | workbench, arexx, installer and amigaguide |
 
-[release notes](https://github.com/akustikrausch/StringRipper/releases/tag/v1.8.0) · [sha-256 checksums](https://github.com/akustikrausch/StringRipper/releases/download/v1.8.0/SHA256SUMS) · [supported formats and limits](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/containers.md)
+[release notes](https://github.com/akustikrausch/StringRipper/releases/tag/v1.8.0) · [sha-256 checksums](https://github.com/akustikrausch/StringRipper/releases/download/v1.8.0/SHA256SUMS) · [supported formats and limits](docs/containers.md)
 
 ## windows
 
@@ -18,7 +18,7 @@ drop files or folders into the window, choose **urls** or **regex** and press **
 
 ![stringripper 1.8.0 on windows with nine filtered links grouped by host and the selected match in paths.txt](docs/img/stringripper-1.8-windows.png)
 
-[window guide](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/file-gui.md) · [installation and updates](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/windows-setup.md) · [command line](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/file-cli.md)
+[window guide](docs/file-gui.md) · [installation and updates](docs/windows-setup.md) · [command line](docs/file-cli.md)
 
 ## classic amiga
 
@@ -30,7 +30,7 @@ press **d** in the window to load eight example links. **unique** groups them in
 
 amigaos 2.04 or later · 640 × 200 or larger · 1 mib recommended for workbench. the 68000, 020, 030, 040 and 060 builds need no fpu. the 060 was tested in emulation. search one file at a time. results grow with available ram.
 
-[getting started](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/amiga/README) · [amigaguide and arexx commands](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/amiga/StringRipper.guide)
+[amiga source](amiga/) · [getting started](amiga/README) · [amigaguide and arexx commands](amiga/StringRipper.guide)
 
 ## macos
 
@@ -42,10 +42,27 @@ open terminal in the unpacked folder. for a first search, save `Tulip17` in a pl
 
 tested on apple silicon. intel and older macos versions remain unverified.
 
-[macos setup](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/MACOS.md) · [command line](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/docs/file-cli.md)
+[macos setup](docs/MACOS.md) · [command line](docs/file-cli.md)
 
 ## source
 
-use the [1.8.0 source, installer and build instructions](https://github.com/akustikrausch/StringRipper/tree/601d80e2fcf4aede61ae390b3cade2da681690ac#build-and-test) for the file edition. the code on `main` belongs to the [earlier 1.7.0 release](https://github.com/akustikrausch/StringRipper/blob/v1.7.0/README.md).
+[desktop source](src/) · [amiga source, installer and icons](amiga/) · [tests](tests/) · [1.8.0 release notes](docs/RELEASE-1.8.0.md)
 
-[mit license](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/LICENSE) · [pcre2](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/third_party/pcre2/LICENCE.md) · [public suffix list](https://github.com/akustikrausch/StringRipper/blob/601d80e2fcf4aede61ae390b3cade2da681690ac/src/psl_data.hpp)
+## build and test
+
+use cmake 3.20 or newer, a c++20 compiler and sqlite3 development files. libarchive and ancient enable the additional archive readers. python 3 enables the command tests.
+
+~~~sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+~~~
+
+see the [windows build](docs/windows-build.md) and [macos build](docs/macos-build.md) for libraries and packaging. for classic amiga use vbcc with the aos68k target, vasm and the amiga ndk. packaging requires jlha and lha. set VBCC and NDK_INCLUDE to the local tool and header folders. use fresh output directories.
+
+~~~sh
+sh amiga/build.sh build-68k
+python3 -B amiga/package.py build-68k dist-68k
+~~~
+
+[mit license](LICENSE) · [pcre2](third_party/pcre2/LICENCE.md) · [sljit](third_party/pcre2/deps/sljit/LICENSE) · [public suffix list](src/psl_data.hpp)

@@ -1,0 +1,25 @@
+Short:        find links, text and patterns in files and archives
+Author:       Andreas Wendorf
+Type:         util/misc
+Version:      %VERSION%
+Architecture: m68k-amigaos >= 2.0.4
+Requires:     Workbench 2.04+, 640x200, 8 point font
+
+search one local file at a time for links, literal text or a byte
+regex. read supported zip, lha, adf and dms members
+directly. choose ascii, petscii or aligned utf-16 with latin-1 output.
+see the guide for supported formats, pattern syntax and limits.
+
+press d for the example and h for help. use presets or save your own.
+results grow with available ram. filter, sort, group identical values,
+copy one or all and save visible rows as tsv, txt, csv or json.
+includes arexx and shell commands, a script, installer and amigaguide.
+allow at least 1 mib for workbench. the readme covers manual setup.
+
+the main program runs on a 68000. alternate builds for 68020, 68030,
+68040 and 68060 are in cpu/. all five run without an fpu.
+
+one lha contains all five programs and both icon sets. after choosing
+the cpu in install, keep colour (with classic fallback) or choose
+classic (four colours) for a four-colour or non-interlaced workbench.
+you can cancel during selection before copying starts.

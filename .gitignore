@@ -6,7 +6,8 @@
 *.lib
 *.o
 *.exe.manifest
-# bin/StringRipper.exe is committed on purpose
+/build-68k/
+/dist-68k/
 /dist/
 # local spec workflow, not part of the repo
 /openspec/

@@ -12,3 +12,11 @@ LICENSE text eol=lf
 *.exe.manifest binary
 *.png   binary
 *.ico   binary
+*.sh    text eol=lf
+amiga/Install text eol=lf
+amiga/README text eol=lf
+amiga/*.rexx text eol=lf
+amiga/*.guide text eol=lf
+amiga/*.readme text eol=lf
+amiga/*.asm text eol=lf
+*.info  binary

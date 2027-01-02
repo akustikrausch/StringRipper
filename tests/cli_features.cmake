@@ -1,3 +1,4 @@
+file(REMOVE "${WORK}/feature-output.csv")
 file(WRITE "${WORK}/feature-input.txt" "TKT-123456\nTKT-654321\nnot a ticket\n")
 set(presets "${SOURCE}/regex-user-presets.ini")
 execute_process(COMMAND "${CLI}" --file "${WORK}/feature-input.txt" --preset email,emial
@@ -80,7 +81,7 @@ execute_process(COMMAND "${CLI}" --file "${WORK}/feature-input.txt"
   --user-preset "Support ticket IDs" --presets-file "${presets}"
   --save-job "Tickets" --save-session "First" --db "${WORK}/feature-sessions.sqlite"
   RESULT_VARIABLE rc OUTPUT_VARIABLE saved ERROR_VARIABLE err)
-if(NOT rc EQUAL 0 OR NOT saved MATCHES "session 1")
+if(NOT rc EQUAL 0 OR NOT err MATCHES "session 1")
   message(FATAL_ERROR "Session/job save failed: ${rc} ${err} ${saved}")
 endif()
 execute_process(COMMAND "${CLI}" --list-jobs --db "${WORK}/feature-sessions.sqlite"
@@ -90,7 +91,7 @@ if(NOT rc EQUAL 0 OR NOT jobs MATCHES "Tickets")
 endif()
 execute_process(COMMAND "${CLI}" --run-job "Tickets" --db "${WORK}/feature-sessions.sqlite"
   --save-session "Second" RESULT_VARIABLE rc OUTPUT_VARIABLE rerun ERROR_VARIABLE err)
-if(NOT rc EQUAL 0 OR NOT rerun MATCHES "session 2")
+if(NOT rc EQUAL 0 OR NOT err MATCHES "session 2")
   message(FATAL_ERROR "Job run failed: ${rc} ${err} ${rerun}")
 endif()
 execute_process(COMMAND "${CLI}" --open-session 1 --db "${WORK}/feature-sessions.sqlite"
@@ -141,19 +142,19 @@ if(NOT rc EQUAL 0 OR NOT output MATCHES "https://dl.rippertest.net/plugins/Synth
 endif()
 file(WRITE "${WORK}/accent-input.txt" "x https://cdn.example.com/files/1.0.0/ufs/Base.rar y\n\"/files/1.0.0/ufs/Pulsación.rar\"\nz https://cdn.example.com/files/1.0.0/ufs/Pulsación.rar\n")
 execute_process(COMMAND "${CLI}" --file "${WORK}/accent-input.txt" --preset fileurl
-  RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err)
+  ENCODING UTF-8 RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err)
 string(REGEX MATCHALL "https://cdn.example.com/files/1.0.0/ufs/Pulsación.rar" full "${output}")
 list(LENGTH full count)
 if(NOT rc EQUAL 0 OR NOT count EQUAL 2)
   message(FATAL_ERROR "Accented download path lost letters or its host: ${rc} ${err} ${output}")
 endif()
 execute_process(COMMAND "${CLI}" --file "${WORK}/accent-input.txt"
-  RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err)
+  ENCODING UTF-8 RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err)
 if(NOT rc EQUAL 0 OR NOT output MATCHES "https://cdn.example.com/files/1.0.0/ufs/Pulsación.rar")
   message(FATAL_ERROR "Accented URL cut in URL mode: ${rc} ${err} ${output}")
 endif()
 execute_process(COMMAND "${CLI}" --threads 1 --file "${WORK}/accent-input.txt"
-  RESULT_VARIABLE rc OUTPUT_VARIABLE one ERROR_VARIABLE err)
+  ENCODING UTF-8 RESULT_VARIABLE rc OUTPUT_VARIABLE one ERROR_VARIABLE err)
 if(NOT rc EQUAL 0 OR NOT one STREQUAL output)
   message(FATAL_ERROR "--threads 1 must give the same output: ${rc} ${err} ${one}")
 endif()

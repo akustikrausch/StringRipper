@@ -18,7 +18,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "Akustikrausch"
-            VALUE "FileDescription",  "StringRipper - rips URLs and regex matches out of processes and files"
+            VALUE "FileDescription",  "StringRipper - local files and archives"
             VALUE "FileVersion",      SR_VER_STR
             VALUE "InternalName",     "StringRipper"
             VALUE "LegalCopyright",   "(c) 2026 Andreas Wendorf, MIT license"

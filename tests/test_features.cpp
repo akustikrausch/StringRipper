@@ -115,6 +115,13 @@ int main(int argc, char** argv) {
         CHECK(sites[0].name == "example.com" && sites[0].items.size() == 2 && sites[1].name == "example.co.uk");   // Z to A
         CHECK(sites[0].items[0].group == "example.com");
         CHECK(sites.back().name == "10.0.0.1");
+        auto ignore = ur::IgnoreRules::parse({"CDN1.example.com"});
+        std::size_t hidden = 0;
+        auto shown = ur::filterIgnored(sites, ignore, &hidden, true);
+        CHECK(hidden == 1 && shown.size() == sites.size() && shown[0].items.size() == 1);
+        CHECK(shown[0].items[0].value == "https://api.example.com/b");
+        CHECK(ur::exportResults(shown, "json").find("cdn1.example.com") == std::string::npos);
+        CHECK(ur::filterIgnored(sites, ignore).front().items.size() == 2);
     }
     auto stats = ur::summarizeResults({a, b});
     CHECK(stats.findings == 3 && stats.byGroup.at("Tickets") == 3);

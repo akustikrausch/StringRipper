@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -42,6 +44,15 @@ inline const char* encName(Enc e) {
 }
 
 enum class Mode { Urls, Regex };
+enum class Utf16Order { Detect, Little, Big };
+
+inline Utf16Order utf16Bom(const std::vector<uint8_t>& data) {
+    if (data.size() >= 2) {
+        if (data[0] == 0xff && data[1] == 0xfe) return Utf16Order::Little;
+        if (data[0] == 0xfe && data[1] == 0xff) return Utf16Order::Big;
+    }
+    return Utf16Order::Detect;
+}
 
 struct Options {
     bool ascii  = true;
@@ -276,7 +287,7 @@ inline std::size_t wideCharAt(const uint8_t* d, std::size_t n, std::size_t k, ui
     return 0;
 }
 
-/* one bit per byte of a block. a: four printable bytes in a row start here.
+/* one bit per byte of a block. a: four printable bytes for regex, five for URLs.
    le/be: a UTF-16 run of that byte order can start here, which is from 8
    units before to 12 units after four printable units in a row (a Latin
    letter may lean on such a stretch two units away, on either side). The
@@ -321,7 +332,7 @@ struct TextMap {
     }
     TextMap() = default;
     TextMap(const uint8_t* d, std::size_t n) { build(d, n); }
-    void build(const uint8_t* d, std::size_t n) {
+    void build(const uint8_t* d, std::size_t n, bool urls = false) {
         const std::size_t words = n / 64 + 3;
         z.resize(words); p.resize(words); a.resize(words); le.resize(words); be.resize(words);
         std::size_t w = 0;
@@ -338,6 +349,7 @@ struct TextMap {
         for (w = 0; w + 2 < words; ++w) {
             const uint64_t ul1 = p[w + 1] & sh(z[w + 1], z[w + 2], 1), ub1 = z[w + 1] & sh(p[w + 1], p[w + 2], 1);
             a[w]  = p[w] & sh(p[w], p[w + 1], 1) & sh(p[w], p[w + 1], 2) & sh(p[w], p[w + 1], 3);
+            if (urls) a[w] &= sh(p[w], p[w + 1], 4);
             le[w] = ul & sh(ul, ul1, 2) & sh(ul, ul1, 4) & sh(ul, ul1, 6);
             be[w] = ub & sh(ub, ub1, 2) & sh(ub, ub1, 4) & sh(ub, ub1, 6);
             ul = ul1; ub = ub1;
@@ -365,6 +377,26 @@ struct TextMap {
     }
 };
 
+template <typename Pred>
+inline std::size_t nextEncoded(std::string_view s, std::size_t i, std::size_t length, Pred member) {
+    while (s.size() - i >= length) {
+        auto first = i + length;
+        while (first > i && member(s[first - 1])) --first;
+        if (first == i) return i;
+        i = first;
+    }
+    return s.size();
+}
+
+constexpr std::size_t urlMin = 8, encodedMin = 16;
+
+inline bool urlCandidate(std::string_view s, const Options& opt) {
+    if (s.size() < urlMin) return false;
+    if (s.find("://") != s.npos) return true;
+    if (opt.escaped && (s.find('%') != s.npos || s.find('\\') != s.npos)) return true;
+    return (opt.base64 || opt.hex) && nextEncoded(s, 0, encodedMin, isBase64Char) < s.size();
+}
+
 /* 8-bit text: printable ASCII, UTF-8, and ANSI Latin letters (turned into
    UTF-8). Stretches shorter than minRun are skipped as always; a long one
    reaches over non-ASCII characters on both sides and takes in the short
@@ -374,7 +406,7 @@ struct TextMap {
 inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
                          std::vector<std::string>& out, std::vector<std::size_t>* offsets = nullptr,
                          std::vector<std::vector<uint32_t>>* maps = nullptr, const TextMap* tm = nullptr,
-                         bool urlOnly = false) {
+                         const Options* urls = nullptr) {
     std::size_t i = 0, floor = 0;
     uint32_t cp = 0; bool ansi = false;
     auto endingAt = [&](std::size_t end) -> std::size_t {
@@ -403,13 +435,9 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
         }
         if (head == start && !(i < n && d[i] >= 0x80 && wideCharAt(d, n, i, cp, ansi))) {
             floor = i;
-            /* a URL scan gets nothing out of a short run without : % or \ */
-            if (urlOnly && i - start < 16) {
-                std::size_t q = start;
-                while (q < i && d[q] != ':' && d[q] != '%' && d[q] != '\\') ++q;
-                if (q == i) continue;
-            }
-            out.emplace_back(reinterpret_cast<const char*>(d + start), i - start);
+            const char* text = reinterpret_cast<const char*>(d + start);
+            if (urls && !urlCandidate({text, i - start}, *urls)) continue;
+            out.emplace_back(text, i - start);
             if (offsets) offsets->push_back(start);
             if (maps) maps->emplace_back();
             continue;
@@ -437,6 +465,7 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
             }
             k += len;
         }
+        if (urls && !urlCandidate(run, *urls)) { i = floor = k; continue; }
         out.push_back(std::move(run));
         if (offsets) offsets->push_back(head);
         if (maps) maps->push_back(mapped ? std::move(map) : std::vector<uint32_t>{});
@@ -450,7 +479,8 @@ inline void extractAscii(const uint8_t* d, std::size_t n, std::size_t minRun,
 template <bool LE>
 inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, std::vector<std::string>& out,
                            std::vector<std::size_t>* offsets, std::vector<std::vector<uint32_t>>* maps,
-                           const TextMap* tm = nullptr, std::size_t phase = 0) {
+                           const TextMap* tm = nullptr, std::size_t phase = 0,
+                           const Options* urls = nullptr) {
     const std::size_t units = n / 2;
     auto u = [d](std::size_t k) -> uint32_t {
         return LE ? uint32_t(d[2 * k]) | uint32_t(d[2 * k + 1]) << 8 : uint32_t(d[2 * k + 1]) | uint32_t(d[2 * k]) << 8;
@@ -470,6 +500,7 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
     };
     std::size_t k = 0;
     const uint64_t lane = phase ? 0xAAAAAAAAAAAAAAAAull : 0x5555555555555555ull;
+    std::string cur;
     while (k < units) {
         for (; k < units; ++k) {
             if (tm) {
@@ -482,7 +513,7 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
         }
         if (k >= units) break;
         const std::size_t start = k;
-        std::string cur; std::vector<uint32_t> map; std::size_t chars = 0; bool mapped = false;
+        cur.clear(); std::vector<uint32_t> map; std::size_t chars = 0; bool mapped = false;
         for (; k < units; ++k) {
             const uint32_t x = u(k);
             if (x - 0x20 <= 0x5E) {
@@ -496,7 +527,7 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
             for (; at < cur.size(); ++at) map.push_back(uint32_t(2 * (k - start)));
             ++chars;
         }
-        if (chars >= minRun) {
+        if (chars >= minRun && (!urls || urlCandidate(cur, *urls))) {
             out.push_back(std::move(cur));
             if (offsets) offsets->push_back(2 * start);
             if (maps) maps->push_back(mapped ? std::move(map) : std::vector<uint32_t>{});
@@ -506,9 +537,10 @@ inline void extractUtf16Of(const uint8_t* d, std::size_t n, std::size_t minRun, 
 inline void extractUtf16(const uint8_t* d, std::size_t n, bool le, std::size_t minRun,
                          std::vector<std::string>& out, std::vector<std::size_t>* offsets = nullptr,
                          std::vector<std::vector<uint32_t>>* maps = nullptr,
-                         const TextMap* tm = nullptr, std::size_t phase = 0) {
-    if (le) extractUtf16Of<true>(d, n, minRun, out, offsets, maps, tm, phase);
-    else extractUtf16Of<false>(d, n, minRun, out, offsets, maps, tm, phase);
+                         const TextMap* tm = nullptr, std::size_t phase = 0,
+                         const Options* urls = nullptr) {
+    if (le) extractUtf16Of<true>(d, n, minRun, out, offsets, maps, tm, phase, urls);
+    else extractUtf16Of<false>(d, n, minRun, out, offsets, maps, tm, phase, urls);
 }
 
 /* context cut at 32 bytes must not split a UTF-8 character */
@@ -588,23 +620,22 @@ template <typename Pred, typename Dec>
 inline void decodeRuns(const std::string& s, std::size_t minRun, bool needEven,
                        Pred isMember, Dec decode, std::vector<std::string>& out,
                        std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+    if (!minRun) minRun = 1;
     std::size_t i = 0;
-    while (i < s.size()) {
-        if (!isMember(s[i])) { ++i; continue; }
-        std::size_t j = i;
+    while ((i = nextEncoded(s, i, minRun, isMember)) < s.size()) {
+        std::size_t j = i + minRun;
         while (j < s.size() && isMember(s[j])) ++j;
-        if (j - i >= minRun) {
-            std::string run = s.substr(i, j - i);
-            if (needEven && (run.size() % 2)) run.pop_back();
-            std::string dec = decode(run);
-            std::size_t printable = 0;
-            for (unsigned char c : dec) if (isPrintable(c)) ++printable;
-            if (dec.size() >= 4 && printable * 2 >= dec.size()) {
-                out.push_back(std::move(dec));
-                if (spans) spans->emplace_back(i, j);
-            }
+        auto len = j - i;
+        if (needEven) len -= len & 1;
+        std::string dec = decode(s.substr(i, len));
+        std::size_t printable = 0;
+        for (unsigned char c : dec) if (isPrintable(c)) ++printable;
+        if (dec.size() >= 4 && printable * 2 >= dec.size()) {
+            out.push_back(std::move(dec));
+            if (spans) spans->emplace_back(i, j);
         }
-        i = j;
+        if (j == s.size()) break;
+        i = j + 1;
     }
 }
 
@@ -865,7 +896,7 @@ public:
 
     void scan(const uint8_t* data, std::size_t n, const std::string& source, Sink& sink,
               uint64_t baseOffset = 0, bool knownOffset = false,
-              bool cutHead = false, bool cutTail = false) const {
+              bool cutHead = false, bool cutTail = false, Utf16Order order = Utf16Order::Detect) const {
         auto view = [&](std::size_t off, const std::vector<uint32_t>& m, std::size_t stride, std::size_t len) {
             const std::size_t end = off + (m.empty() ? len * stride : m.back() + stride);
             return detail::RunView{baseOffset + off, knownOffset, stride, m.empty() ? nullptr : &m,
@@ -875,10 +906,11 @@ public:
         std::vector<std::size_t> asciiOffsets;
         std::vector<std::vector<uint32_t>> asciiMaps;
         thread_local detail::TextMap map;
-        if (opt_.minRun >= 4) map.build(data, n);
+        if (opt_.minRun >= 4) map.build(data, n, urlMode_);
         const detail::TextMap* tm = opt_.minRun >= 4 ? &map : nullptr;
+        const Options* urls = urlMode_ ? &opt_ : nullptr;
         if (opt_.ascii || opt_.base64 || opt_.hex || opt_.escaped)
-            detail::extractAscii(data, n, opt_.minRun, ascii, &asciiOffsets, &asciiMaps, tm, urlMode_);
+            detail::extractAscii(data, n, opt_.minRun, ascii, &asciiOffsets, &asciiMaps, tm, urls);
         for (std::size_t i = 0; i < ascii.size(); ++i) {
             const detail::RunView v = view(asciiOffsets[i], asciiMaps[i], 1, ascii[i].size());
             if (opt_.ascii) match(ascii[i], Enc::Ascii, source, sink, v);
@@ -892,9 +924,11 @@ public:
             std::vector<bool> isLe;
             for (std::size_t phase = 0; phase < 2 && phase < n; ++phase) {
                 for (bool le : {true, false}) {
+                    if (order != Utf16Order::Detect &&
+                        (((baseOffset + phase) & 1) || le != (order == Utf16Order::Little))) continue;
                     const std::size_t first = wideOffsets.size();
                     detail::extractUtf16(data + phase, n - phase, le, opt_.minRun,
-                                         wide, &wideOffsets, &wideMaps, tm, phase);
+                                         wide, &wideOffsets, &wideMaps, tm, phase, urls);
                     for (std::size_t i = first; i < wideOffsets.size(); ++i) wideOffsets[i] += phase;
                     isLe.resize(wideOffsets.size(), le);
                 }
@@ -925,7 +959,7 @@ public:
                 if (opt_.base64) {
                     std::vector<std::string> dec;
                     std::vector<std::pair<std::size_t, std::size_t>> spans;
-                    detail::decodeRuns(sp, 16, false, [](char c) { return detail::isBase64Char(c); }, detail::decodeBase64, dec, &spans);
+                    detail::decodeRuns(sp, detail::encodedMin, false, [](char c) { return detail::isBase64Char(c); }, detail::decodeBase64, dec, &spans);
                     for (std::size_t i = 0; i < dec.size(); ++i) {
                         scanDecoded(dec[i], Enc::Base64, source, sink,
                                     rv.cutHead && spans[i].first == 0, rv.cutTail && spans[i].second == sp.size());
@@ -935,7 +969,7 @@ public:
                 if (opt_.hex) {
                     std::vector<std::string> dec;
                     std::vector<std::pair<std::size_t, std::size_t>> spans;
-                    detail::decodeRuns(sp, 16, true, [](char c) { return detail::isHexChar(c); }, detail::decodeHex, dec, &spans);
+                    detail::decodeRuns(sp, detail::encodedMin, true, [](char c) { return detail::isHexChar(c); }, detail::decodeHex, dec, &spans);
                     for (std::size_t i = 0; i < dec.size(); ++i)
                         scanDecoded(dec[i], Enc::Hex, source, sink,
                                     rv.cutHead && spans[i].first == 0, rv.cutTail && spans[i].second == sp.size());
@@ -1071,7 +1105,7 @@ private:
             }
             if (emit && url.size() <= opt_.maxCandidate &&
                 !(rv.cutHead && start == 0) && !(rv.cutTail && end == s.size()) &&
-                url.size() >= 8 && detail::plausibleHost(host) &&
+                url.size() >= detail::urlMin && detail::plausibleHost(host) &&
                 !(opt_.dropCrap && detail::looksCrap(host)) &&
                 (opt_.schemes.empty() ||
                  std::find(opt_.schemes.begin(), opt_.schemes.end(), scheme) != opt_.schemes.end()))
@@ -1184,7 +1218,10 @@ inline std::vector<Group> mergeSinks(std::vector<Sink>& sinks) {
               [&](const Group& a, const Group& b) { return desc(a.name, b.name); });
     for (auto& g : groups)
         std::sort(g.items.begin(), g.items.end(),
-                  [&](const Finding& a, const Finding& b) { return desc(a.value, b.value); });
+                  [&](const Finding& a, const Finding& b) {
+                      if (a.value != b.value) return desc(a.value, b.value);
+                      return std::tie(a.source, a.offset, a.enc) < std::tie(b.source, b.offset, b.enc);
+                  });
     return groups;
 }
 

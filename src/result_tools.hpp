@@ -377,14 +377,17 @@ inline std::string quoteArg(const std::string& a) {
 }
 
 inline std::vector<Group> filterIgnored(const std::vector<Group>& groups, const IgnoreRules& rules,
-                                        std::size_t* hidden = nullptr) {
+                                        std::size_t* hidden = nullptr, bool urlHosts = false) {
     std::vector<Group> out;
     std::size_t gone = 0;
     for (const auto& g : groups) {
         if (rules.hidesGroup(g.name)) { gone += g.items.size(); continue; }
         Group keep{g.name, {}};
-        for (const auto& f : g.items)
-            if (rules.hidesValue(f.value)) ++gone; else keep.items.push_back(f);
+        for (const auto& f : g.items) {
+            if (rules.hidesValue(f.value) || (urlHosts && !rules.groups.empty() &&
+                f.value.find("://") != std::string::npos && rules.hidesGroup(detail::urlHost(f.value)))) ++gone;
+            else keep.items.push_back(f);
+        }
         if (!keep.items.empty()) out.push_back(std::move(keep));
     }
     if (hidden) *hidden = gone;

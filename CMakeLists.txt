@@ -4,60 +4,66 @@ project(StringRipper LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# StringRipper reuses FXChainPlayer's ripper reader (the optimized, hardened Win32
-# process/memory backend). Point this at your FXChainPlayer checkout; defaults to
-# the sibling folder ../VST-Player.
-set(FXCHAINPLAYER_DIR "${CMAKE_SOURCE_DIR}/../VST-Player" CACHE PATH "FXChainPlayer source checkout")
-set(FX_SRC "${FXCHAINPLAYER_DIR}/src")
-set(SQLITE_DIR "${FXCHAINPLAYER_DIR}/third_party/sqlite")
-if(NOT WIN32)
-  find_package(SQLite3 QUIET)
+set(SR_FILES_ONLY ON CACHE BOOL "Build the file edition" FORCE)
+option(SR_NO_SSE2 "Use portable byte scanning for comparisons" OFF)
+if(SR_NO_SSE2)
+  add_compile_definitions(SR_NO_SSE2)
 endif()
-if(NOT WIN32 AND SQLite3_FOUND)
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  add_compile_options(/utf-8)
+endif()
+find_package(SQLite3 REQUIRED)
+if(SQLite3_FOUND)
   add_library(sr_sqlite INTERFACE)
-  target_link_libraries(sr_sqlite INTERFACE SQLite::SQLite3)
-elseif(EXISTS "${SQLITE_DIR}/sqlite3.c")
-  add_library(sr_sqlite STATIC "${SQLITE_DIR}/sqlite3.c")
-  target_include_directories(sr_sqlite PUBLIC "${SQLITE_DIR}")
-  target_compile_definitions(sr_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(sr_sqlite INTERFACE SQLite3::SQLite3)
+  else()
+    target_link_libraries(sr_sqlite INTERFACE SQLite::SQLite3)
+  endif()
+endif()
+option(SR_OFFLINE_KIT "Use local archive sources and portable file tests" OFF)
+if(SR_OFFLINE_KIT)
+  include(cmake/portable-codecs.cmake)
 else()
-  message(FATAL_ERROR "SQLite not found: install SQLite3 development files or set -DFXCHAINPLAYER_DIR=<checkout>.")
+  find_package(LibArchive 3.4 QUIET)
+  find_path(ANCIENT_INCLUDE ancient/ancient.hpp)
+  find_library(ANCIENT_LIBRARY ancient)
 endif()
 # PCRE2 10.49 (BSD), vendored: the regex engine, 8-bit with JIT.
 add_library(sr_pcre2 STATIC third_party/pcre2/pcre2_all.c)
 link_libraries(sr_pcre2)
+if(LibArchive_FOUND)
+  add_compile_definitions(SR_ARCHIVE)
+  link_libraries(LibArchive::LibArchive)
+  if(APPLE)
+    find_library(SR_COREFOUNDATION CoreFoundation REQUIRED)
+    link_libraries(${SR_COREFOUNDATION})
+  endif()
+  option(SR_STATIC_ARCHIVE "Link a static Windows libarchive with zlib" OFF)
+  if(WIN32 AND SR_STATIC_ARCHIVE)
+    find_package(ZLIB REQUIRED)
+    add_compile_definitions(LIBARCHIVE_STATIC)
+    link_libraries(ZLIB::ZLIB bcrypt)
+  endif()
+else()
+  message(STATUS "ZIP/LhA unavailable (see docs/containers.md)")
+endif()
+if(ANCIENT_INCLUDE AND ANCIENT_LIBRARY)
+  include_directories("${ANCIENT_INCLUDE}")
+  link_libraries("${ANCIENT_LIBRARY}")
+  add_compile_definitions(SR_ANCIENT)
+else()
+  message(STATUS "DMS unavailable (see docs/containers.md)")
+endif()
 add_library(sr_store STATIC src/session_store.cpp)
 target_include_directories(sr_store PUBLIC src)
 target_link_libraries(sr_store PUBLIC sr_sqlite)
 
+find_package(Threads REQUIRED)
 if(WIN32)
-  if(NOT EXISTS "${FX_SRC}/audio/rip_backend_win32.cpp")
-    message(FATAL_ERROR "FXChainPlayer source not found at ${FX_SRC}. Set -DFXCHAINPLAYER_DIR=<checkout>.")
-  endif()
-
-  # Static CRT so the result is a single portable exe with no runtime DLLs.
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
-
-  add_executable(StringRipper WIN32
-    src/main.cpp
-    "${FX_SRC}/audio/rip_backend_win32.cpp"    # reused FXChainPlayer ripper backend
-    src/StringRipper.rc
-    src/scan_core.hpp
-    src/regex_presets.hpp
-    src/scan_driver.hpp
-    src/scan_service.hpp
-    src/process_scan_win32.hpp
-    src/process_info_win32.hpp
-    src/watch.hpp
-    src/inflate.hpp
-    src/token_tools.hpp
-    src/domain_tools.hpp
-    src/file_read.hpp
-    src/workspace.hpp
-    src/session_store.hpp
-    src/version.h)
-
-  target_include_directories(StringRipper PRIVATE "${FX_SRC}")
+  add_executable(StringRipper WIN32 src/main.cpp src/StringRipper.rc)
+  target_compile_definitions(StringRipper PRIVATE SR_FILES_ONLY)
   target_link_libraries(StringRipper PRIVATE sr_store)
   target_compile_definitions(StringRipper PRIVATE UNICODE _UNICODE)
   add_custom_command(TARGET StringRipper POST_BUILD
@@ -67,21 +73,17 @@ if(WIN32)
       -P "${CMAKE_SOURCE_DIR}/cmake/seed-presets.cmake")
   if(MSVC)
     target_compile_options(StringRipper PRIVATE /W3 /permissive- /EHsc)
-  elseif(MINGW)
-    set_source_files_properties("${FX_SRC}/audio/rip_backend_win32.cpp"
-      PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_SOURCE_DIR}/src/mingw_audio_meter_compat.hpp")
   endif()
+  set(file_cli stringripper-cli)
 else()
-  # macOS / Linux: the portable CLI (files and folders; process memory is
-  # Windows-only). See docs/MACOS.md and build-macos.sh.
-  find_package(Threads REQUIRED)
-  add_executable(stringripper src/cli_main.cpp)
-  target_include_directories(stringripper PRIVATE src)
-  target_link_libraries(stringripper PRIVATE Threads::Threads)
-  target_link_libraries(stringripper PRIVATE sr_store)
+  set(file_cli stringripper)
+endif()
+add_executable(${file_cli} src/cli_main.cpp)
+target_link_libraries(${file_cli} PRIVATE Threads::Threads sr_store)
+if(MINGW)
+  target_link_options(${file_cli} PRIVATE -municode)
 endif()
 
-# Portable core self-test (no Windows APIs, no FXChainPlayer).
 enable_testing()
 add_executable(benchmark_scan EXCLUDE_FROM_ALL tests/benchmark_scan.cpp)
 target_include_directories(benchmark_scan PRIVATE src)
@@ -97,36 +99,52 @@ add_executable(test_features tests/test_features.cpp)
 add_test(NAME result_features COMMAND test_features)
 add_executable(test_inflate tests/test_inflate.cpp)
 add_test(NAME inflate COMMAND test_inflate)
-add_executable(test_tokens tests/test_tokens.cpp)
-add_test(NAME jwt_tokens COMMAND test_tokens)
 add_executable(test_domains tests/test_domains.cpp)
 add_test(NAME domains_psl COMMAND test_domains)
-add_executable(test_watch tests/test_watch.cpp)
-target_include_directories(test_watch PRIVATE src)
-add_test(NAME watch_tree COMMAND test_watch)
 add_test(NAME export_json_strict COMMAND ${CMAKE_COMMAND}
   "-DFEATURES=$<TARGET_FILE:test_features>" -P "${CMAKE_SOURCE_DIR}/tests/json_strict.cmake")
 add_executable(test_workspace tests/test_workspace.cpp)
 target_link_libraries(test_workspace PRIVATE sr_store)
 add_test(NAME workspace COMMAND test_workspace)
-if(NOT WIN32)
-  add_test(NAME cli_features COMMAND ${CMAKE_COMMAND}
-    "-DCLI=$<TARGET_FILE:stringripper>" "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DWORK=${CMAKE_BINARY_DIR}"
-    -P "${CMAKE_SOURCE_DIR}/tests/cli_features.cmake")
+add_test(NAME cli_features COMMAND ${CMAKE_COMMAND}
+  "-DCLI=$<TARGET_FILE:${file_cli}>" "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DWORK=${CMAKE_BINARY_DIR}"
+  -P "${CMAKE_SOURCE_DIR}/tests/cli_features.cmake")
+add_executable(test_petscii tests/petscii.cpp)
+add_test(NAME petscii COMMAND test_petscii)
+if(LibArchive_FOUND)
+  add_executable(test_container_cancel tests/container_cancel.cpp)
+  target_link_libraries(test_container_cancel PRIVATE Threads::Threads)
+  add_test(NAME container_cancel COMMAND test_container_cancel)
+endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  set(qa_options)
+  if(LibArchive_FOUND)
+    list(APPEND qa_options --archives)
+  endif()
+  add_test(NAME file_qa COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/file_qa.py"
+    "$<TARGET_FILE:${file_cli}>" "${CMAKE_BINARY_DIR}" ${qa_options})
+  if(WIN32)
+    add_test(NAME win_file_qa COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/file_qa.py"
+      "$<TARGET_FILE:StringRipper>" "${CMAKE_BINARY_DIR}" ${qa_options})
+  endif()
+  set(cli_suites file_commands local_paths)
+  if(LibArchive_FOUND AND ANCIENT_INCLUDE AND ANCIENT_LIBRARY)
+    list(APPEND cli_suites local_containers)
+  endif()
+  foreach(suite IN LISTS cli_suites)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "$<TARGET_FILE:${file_cli}>")
+    if(WIN32)
+      add_test(NAME win_${suite} COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "$<TARGET_FILE:StringRipper>")
+    endif()
+  endforeach()
+endif()
+if(WIN32)
+  add_executable(test_inspector tests/inspector_win32.cpp)
+  target_compile_definitions(test_inspector PRIVATE SR_FILES_ONLY)
+  target_link_libraries(test_inspector PRIVATE sr_store)
+  add_test(NAME inspector COMMAND test_inspector)
 endif()
 
-if(WIN32)
-  add_executable(test_process_guard tests/test_process_guard.cpp)
-  add_test(NAME process_guard COMMAND test_process_guard)
-  add_executable(test_process_info tests/test_process_info.cpp)
-  target_include_directories(test_process_info PRIVATE src)
-  add_test(NAME process_info COMMAND test_process_info)
-endif()
-# Driver test: runs the multi-threaded scan over a mock IMemoryReader (needs the
-# FXChainPlayer headers for the interface, but opens no real process). Skipped
-# where that checkout is absent (e.g. a bare macOS build box).
-if(EXISTS "${FX_SRC}/audio/memory_ripper.h")
-  add_executable(test_driver tests/test_driver.cpp)
-  target_include_directories(test_driver PRIVATE "${FX_SRC}" src)
-  add_test(NAME scan_driver COMMAND test_driver)
-endif()

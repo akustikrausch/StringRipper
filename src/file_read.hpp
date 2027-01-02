@@ -16,12 +16,16 @@ namespace ur {
 
 inline bool globMatch(std::string_view pattern, std::string_view value) {
     std::size_t p = 0, v = 0, star = std::string_view::npos, retry = 0;
+    auto next = [&](std::size_t i) {
+        while (++i < value.size() && (static_cast<unsigned char>(value[i]) & 0xC0) == 0x80) {}
+        return i;
+    };
     while (v < value.size()) {
-        if (p < pattern.size() && (pattern[p] == '?' ||
-            std::tolower(static_cast<unsigned char>(pattern[p])) ==
-            std::tolower(static_cast<unsigned char>(value[v])))) { ++p; ++v; }
+        if (p < pattern.size() && pattern[p] == '?') { ++p; v = next(v); }
         else if (p < pattern.size() && pattern[p] == '*') { star = p++; retry = v; }
-        else if (star != std::string_view::npos) { p = star + 1; v = ++retry; }
+        else if (p < pattern.size() && std::tolower(static_cast<unsigned char>(pattern[p])) ==
+                 std::tolower(static_cast<unsigned char>(value[v]))) { ++p; ++v; }
+        else if (star != std::string_view::npos) { p = star + 1; v = retry = next(retry); }
         else return false;
     }
     while (p < pattern.size() && pattern[p] == '*') ++p;
@@ -51,16 +55,16 @@ inline bool patternListMatch(const std::string& patterns, const std::filesystem:
     return false;
 }
 
-inline bool selectedFile(const std::filesystem::path& path, const FileSelection& selection,
-                         std::uintmax_t maxBytes = 0) {
-    if (!selection.include.empty() && !patternListMatch(selection.include, path)) return false;
+inline bool selectedFile(const std::filesystem::directory_entry& entry, const FileSelection& selection,
+                         std::uintmax_t maxBytes, uint64_t& size, std::error_code& ec) {
+    const auto& path = entry.path();
+    if (selection.include != "*" && !selection.include.empty() && !patternListMatch(selection.include, path)) return false;
     if (!selection.exclude.empty() && patternListMatch(selection.exclude, path)) return false;
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
+    size = entry.file_size(ec);
     if (ec || (maxBytes && size > maxBytes) || size < selection.minSize ||
         (selection.maxSize && size > selection.maxSize)) return false;
     if (selection.modifiedAfter || selection.modifiedBefore) {
-        auto modified = std::filesystem::last_write_time(path, ec);
+        auto modified = entry.last_write_time(ec);
         if (ec) return false;
         auto utc = std::chrono::time_point_cast<std::chrono::seconds>(
             modified - decltype(modified)::clock::now() + std::chrono::system_clock::now());
@@ -73,25 +77,37 @@ inline bool selectedFile(const std::filesystem::path& path, const FileSelection&
 
 inline std::vector<std::filesystem::path>
 expandInputs(const std::vector<std::filesystem::path>& inputs, std::uintmax_t maxBytes = 0,
-             const std::function<bool()>& cancel = {}, const FileSelection& selection = {}) {
-    std::vector<std::filesystem::path> files;
-    std::error_code ec;
+             const std::function<bool()>& cancel = {}, const FileSelection& selection = {},
+             std::vector<uint64_t>* sizes = nullptr, bool* denied = nullptr) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> files;
+    auto add = [&](const fs::directory_entry& entry) {
+        std::error_code error;
+        uint64_t size = 0;
+        if (entry.is_regular_file(error) && selectedFile(entry, selection, maxBytes, size, error)) {
+            files.push_back(entry.path());
+            if (sizes) sizes->push_back(size);
+        }
+        if (error && denied) *denied = true;
+    };
     for (const auto& in : inputs) {
         if (cancel && cancel()) break;
-        if (std::filesystem::is_directory(in, ec)) {
-            for (auto it = std::filesystem::recursive_directory_iterator(
-                     in, std::filesystem::directory_options::skip_permission_denied, ec);
-                 it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                if (cancel && cancel()) return files;
-                if (ec) break;
-                if (it->is_directory(ec) && !selection.exclude.empty() &&
-                    patternListMatch(selection.exclude, it->path())) { it.disable_recursion_pending(); continue; }
-                if (!it->is_regular_file(ec) || !selectedFile(it->path(), selection, maxBytes)) continue;
-                files.push_back(it->path());
-            }
-        } else if (std::filesystem::is_regular_file(in, ec)) {
-            if (selectedFile(in, selection, maxBytes)) files.push_back(in);
+        std::error_code ec;
+        fs::directory_entry root(in, ec);
+        if (ec) { if (denied) *denied = true; continue; }
+        if (!root.is_directory(ec)) { add(root); continue; }
+        fs::recursive_directory_iterator it(in, fs::directory_options::skip_permission_denied, ec), end;
+        while (it != end) {
+            if (cancel && cancel()) return files;
+            if (it->is_symlink(ec)) it.disable_recursion_pending();
+            else if (!selection.exclude.empty() && it->is_directory(ec) &&
+                     patternListMatch(selection.exclude, it->path())) it.disable_recursion_pending();
+            else add(*it);
+            if (ec && denied) *denied = true;
+            it.increment(ec);
+            if (ec && denied) *denied = true;
         }
+        if (ec && denied) *denied = true;
     }
     return files;
 }
